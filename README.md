@@ -1,5 +1,3 @@
-# magpie-community/opencode-raccoon
-
 OpenCode & Magpie provider plugin for **SenseTime Raccoon (商汤小浣熊, `xiaohuanxiong.com`)**.
 
 > **fork（cat-clash/magpie-raccoon）**：基于 magpie-community/plugins `packages/raccoon` v0.1.17，
