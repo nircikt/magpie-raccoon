@@ -1,4 +1,4 @@
-# @magpie-community/opencode-raccoon-auth
+# magpie-community/opencode-raccoon
 
 OpenCode & Magpie provider plugin for **SenseTime Raccoon (商汤小浣熊, `xiaohuanxiong.com`)**.
 
