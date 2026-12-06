@@ -31,6 +31,7 @@ import {
   withHeader,
   clarifyError,
 } from "./resilience.mjs"
+import { slimChatBody } from "./src/body-slim.mjs"
 
 const PROVIDER_ID = "raccoon"
 const PROVIDER_NAME = "商汤小浣熊"
@@ -563,7 +564,8 @@ function parseCatalog(payload) {
       if (!id || seen.has(id)) continue
       seen.add(id)
       const codename = String(entry?.description ?? "").trim()
-      const displayName = String(entry?.display_name ?? "").trim() || (codename && codename.length <= 64 ? codename : id)
+      const baseName = String(entry?.display_name ?? "").trim() || (codename && codename.length <= 64 ? codename : id)
+      const displayName = baseName
       const tags = (Array.isArray(entry?.tags) ? entry.tags : []).map((t) => String(t ?? "").trim().toLowerCase()).filter(Boolean)
       const images = tags.some((t) => t === "vision" || t === "image" || t === "image-understanding")
       const context = Math.floor(numOf(entry?.context_window ?? entry?.contextWindow ?? entry?.params?.context_window ?? entry?.params?.contextWindow) || 200_000)
@@ -573,6 +575,9 @@ function parseCatalog(payload) {
       const rate = effRate ?? baseRate
       const free = rate === 0
       const rateWas = baseRate !== undefined && effRate !== undefined && effRate < baseRate ? baseRate : undefined
+      // 活动限免（有效倍率 0、原倍率 >0）在卡片名上标出来，用户一眼看到 0 成本模型
+      const limitedFree = free && baseRate !== undefined && baseRate > 0
+      const label = limitedFree ? `${baseName}（限免）` : baseName
       // The catalog already says whether a model thinks and at which levels;
       // claiming thinking for every model is what #598 opened about. A catalog
       // that names no raccoon_thinking at all keeps the old claim, so nothing
@@ -582,7 +587,7 @@ function parseCatalog(payload) {
       const declaresThinking = !!rawThinking && typeof rawThinking === "object" && !Array.isArray(rawThinking)
       out.push({
         id,
-        name: displayName,
+        name: label,
         context,
         output,
         images,
@@ -660,7 +665,7 @@ function configModels() {
     FALLBACK_MODELS.map((m) => [
       m.id,
       {
-        name: m.name,
+        name: m.free && m.rateWas > 0 ? `${m.name}（限免）` : m.name,
         limit: { context: m.context, output: m.output },
         tool_call: true,
         reasoning: !!m.reasoning,
@@ -1481,7 +1486,11 @@ function turnOf(session, body) {
 
 // ---- Plugin export ----------------------------------------------------------
 
-export const RaccoonAuthPlugin = async ({ client }) => {
+export const RaccoonAuthPlugin = async ({ client, magpie } = {}) => {
+  // 请求体无损去重默认开；显式关闭（magpie 插件选项 body_dedupe=false）才不做。
+  const dedupeOn = () => {
+    try { return magpie?.option?.(PROVIDER_ID, "body_dedupe") !== false } catch { return true }
+  }
   const saveAuth = async (next) => {
     try {
       await client?.auth?.set?.({ path: { id: PROVIDER_ID }, body: next })
@@ -1531,6 +1540,14 @@ export const RaccoonAuthPlugin = async ({ client }) => {
     auth: {
       provider: PROVIDER_ID,
       refreshLead: LEAD_MS,
+      options: [
+        {
+          key: "body_dedupe",
+          label: "请求体无损去重",
+          description: "（默认开）只折叠逐字节相同的重复消息（相邻重复 / 重复 system / 整段重复粘贴），删的是纯重复、不丢信息。小浣熊按输入 token 计积分，重复部分不再重复扣费。",
+          default: true,
+        },
+      ],
       async refresh(auth) {
         if (auth?.type !== "oauth" || !auth.access || auth.source === "desktop") return undefined
         if (!auth.refresh) return undefined
@@ -1594,6 +1611,12 @@ export const RaccoonAuthPlugin = async ({ client }) => {
             if (thinking) {
               const levelled = applyThinkingLevel(bodyText, thinking)
               if (levelled) bodyText = levelled
+            }
+            // 无损瘦身：只折叠逐字节相同的重复消息（不丢信息），
+            // 按输入 token 计费下省掉「同一份内容发了多遍」的量。
+            if (dedupeOn()) {
+              const slimmed = slimChatBody(bodyText)
+              if (slimmed !== null) bodyText = slimmed
             }
 
             const sendOnce = (cred, attempt = 0) => {
