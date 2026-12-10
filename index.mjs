@@ -13,7 +13,7 @@
 import { createHash, randomUUID, randomBytes } from "node:crypto"
 import { createServer } from "node:http"
 import { mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs"
-import { homedir } from "node:os"
+import { homedir, release } from "node:os"
 import { dirname, join } from "node:path"
 import {
   pacingGate,
@@ -46,23 +46,126 @@ const LEAD_MS = 5 * 60 * 1000
 const KEEP_RENEWED_MS = 60 * 1000
 const CATALOG_TTL_MS = 10 * 60 * 1000
 
+// 小浣熊的账号临时限制码（HTTP 429）：「检测到异常调用或非官方客户端访问，
+// 账号已临时限制使用，限制将在几小时后自动解除」。上游 0.1.27 的做法是原样
+// 保留厂商文案，带 resets_at + Retry-After 10800，让宿主休息 3 小时。
+// fork 原先当成普通 429：本地退避重试 3 次（白等 ~15s），再补一个 15s 的
+// Retry-After → magpie 15s 后再撞 → 限制继续（审计 BUG-E）。
+const RESTRICTED_CODE = 200109
+const RESTRICTED_REST_S = 3 * 3600
+
+function restrictedSaid(payload, text) {
+  if ([payload?.code, payload?.error?.code].some((c) => c != null && String(c).trim() === String(RESTRICTED_CODE))) return true
+  return text.includes(`[${RESTRICTED_CODE}]`)
+}
+
+async function restrictedAnswer(res, signInState) {
+  if (res.status !== 429) return null
+  let text = ""
+  try {
+    text = await res.clone().text()
+  } catch {
+    return null
+  }
+  let payload = null
+  try {
+    payload = JSON.parse(text)
+  } catch {}
+  if (!restrictedSaid(payload, text)) return null
+  res.body?.cancel().catch(() => {})
+  const said = vendorErrorText(payload, "") || text.trim().slice(0, 500) || "商汤小浣熊已临时限制这个账号"
+  const message = `${said}${said.includes(String(RESTRICTED_CODE)) ? "" : ` [${RESTRICTED_CODE}]`}（这个账号暂停使用 3 小时）`
+  return new Response(
+    JSON.stringify({ error: { message, type: "raccoon_restricted", code: RESTRICTED_CODE, resets_at: Math.ceil(Date.now() / 1000) + RESTRICTED_REST_S } }),
+    { status: 429, headers: { "Content-Type": "application/json", "Retry-After": String(RESTRICTED_REST_S), "X-Magpie-Sign-In": signInState } },
+  )
+}
+
 const desktopPlatform = (plat = process.platform) => (plat === "darwin" ? "desktop-mac" : "desktop-windows")
 const desktopHeaders = () => ({
   "X-Client-Platform": desktopPlatform(),
   "X-Client-Version": "v1.0.0",
 })
 
+// ---- 桌面客户端的出网请求头 -------------------------------------------------
+// 审计 BUG-G：fork 原实现把宿主/agent 的入站头整体转发给上游（实测
+// User-Agent: dsh-agent/...、X-Forwarded-For 都原样带出去）。上游用小浣熊
+// 桌面端 1.3.0 的内置 agent（openai-python 2.8.0）发请求；"检测到异常调用
+// 或非官方客户端访问"的限制码 200109 正是靠这些头判断的。这里只发桌面客户端
+// 自己那组头，会话/鉴权/追踪头随后单独加上，入站头只用来读会话 id。
+const CLIENT_APP_VERSION = "1.3.0"
+const CLIENT_PACKAGE = "@raccoon/office-desktop"
+const OPENAI_PYTHON = "2.8.0"
+const CPYTHON = "3.12.13"
+const READ_TIMEOUT_S = "1200.0"
+
+const clientPlatformName = (plat = process.platform, arch = process.arch) => {
+  const os = plat === "darwin" ? "macos" : plat === "win32" ? "windows" : plat === "linux" ? "linux" : "unknown"
+  const a = arch === "ia32" ? "x86" : ["x64", "arm", "arm64"].includes(arch) ? arch : "unknown"
+  return `desktop-${os}-${a}`
+}
+const stainlessOS = (plat = process.platform) =>
+  plat === "darwin" ? "MacOS" : plat === "win32" ? "Windows" : plat === "linux" ? "Linux" : `Other:${plat}`
+const stainlessArch = (arch = process.arch) =>
+  arch === "arm64" ? "arm64" : arch === "x64" ? "x64" : arch === "ia32" ? "x32" : arch === "arm" ? "arm" : `other:${arch}`
+
+let systemVersionRead
+function systemVersion(plat = process.platform) {
+  if (plat !== "darwin") return release().trim()
+  if (systemVersionRead === undefined) {
+    systemVersionRead = ""
+    try {
+      const plist = readFileSync("/System/Library/CoreServices/SystemVersion.plist", "utf8")
+      const v = /<key>ProductVersion<\/key>\s*<string>([0-9.]+)<\/string>/.exec(plist)?.[1] ?? ""
+      const parts = v.split(".").filter(Boolean)
+      if (parts.length) systemVersionRead = [...parts, "0", "0"].slice(0, 3).join(".")
+    } catch {}
+  }
+  return systemVersionRead
+}
+
+function clientChatHeaders(plat = process.platform, arch = process.arch) {
+  const h = {
+    Accept: "application/json",
+    "Content-Type": "application/json",
+    "User-Agent": `AsyncOpenAI/Python ${OPENAI_PYTHON}`,
+    "X-Stainless-Lang": "python",
+    "X-Stainless-Package-Version": OPENAI_PYTHON,
+    "X-Stainless-OS": stainlessOS(plat),
+    "X-Stainless-Arch": stainlessArch(arch),
+    "X-Stainless-Runtime": "CPython",
+    "X-Stainless-Runtime-Version": CPYTHON,
+    "X-Stainless-Async": "async:asyncio",
+    "x-stainless-retry-count": "0",
+    "x-stainless-read-timeout": READ_TIMEOUT_S,
+    "x-client-name": CLIENT_PACKAGE,
+    "x-client-platform": clientPlatformName(plat, arch),
+    "x-client-version": `v${CLIENT_APP_VERSION}`,
+    "x-client-channel": "official",
+  }
+  const os = systemVersion(plat)
+  if (os) h["x-client-os-version"] = os
+  return h
+}
+
+// 静态兜底 = 2026-12-10 23:00 真实 /model_catalog 全量 + 逐个 POST 200 验证。
+// 旧表里的 raccoon-8c4485 / sn-kimi-k3 / sn-deepseek-v4-1-flash /
+// raccoon-chat-ml-5-5 实测全是 400 {"code":100004,"message":"param model unsupport"}：
+// catalog 正常时看不见，catalog 一挂回退就会给用户几个必失败的模型（审计 BUG-B）。
 const FALLBACK_MODELS = [
-  { id: "raccoon-8c4485", name: "Raccoon-Work", context: 1_000_000, output: 100_000, images: true, reasoning: true, rate: 1, free: false },
-  { id: "raccoon-19b265", name: "Raccoon-Work-260817-A", context: 1_000_000, output: 100_000, images: false, reasoning: true, rate: 1, free: false },
-  { id: "raccoon-405a1c", name: "Raccoon-Work-260817-B", context: 1_000_000, output: 100_000, images: false, reasoning: false, rate: 1, free: false },
+  // 客户端内部模型（visible:false 但 chat 200，办公/代码/图像）
+  { id: "raccoon-090dd3", name: "Raccoon-Work", context: 1_000_000, output: 100_000, images: true, reasoning: true, rate: 1, free: false },
+  { id: "raccoon-19b265", name: "Raccoon-Work-A", context: 1_000_000, output: 100_000, images: false, reasoning: true, rate: 1, free: false },
+  { id: "raccoon-405a1c", name: "Raccoon-Work-B", context: 1_000_000, output: 100_000, images: false, reasoning: true, rate: 1, free: false },
+  // 可见 8 个
   { id: "sn-sensenova-6-8-flash", name: "SenseNova-6.8-Flash", context: 256_000, output: 63_999, images: true, reasoning: true, rate: 0, rateWas: 0.5, free: true },
   { id: "sn-sensenova-6-8-flash-lite", name: "SenseNova-6.8-Flash-Lite", context: 256_000, output: 63_999, images: true, reasoning: true, rate: 0, rateWas: 0.5, free: true },
-  { id: "sn-glm-5-3", name: "GLM-5-3", context: 1_000_000, output: 100_000, images: true, reasoning: true, rate: 0.75, free: false },
-  { id: "sn-kimi-k3", name: "Kimi-K3", context: 1_000_000, output: 100_000, images: true, reasoning: true, rate: 1, free: false },
-  { id: "sn-glm-5-3-flash", name: "GLM-5-3-Flash", context: 1_000_000, output: 100_000, images: false, reasoning: true, rate: 0.2, free: false },
-  { id: "sn-deepseek-v4-1-flash", name: "DeepSeek-V4.1-Flash", context: 1_000_000, output: 100_000, images: false, reasoning: true, rate: 0.25, free: false },
-  { id: "raccoon-chat-ml-5-5", name: "Raccoon Chat (默认)", context: 180_000, output: 80_000, images: false, reasoning: true, rate: 1, free: false },
+  { id: "sn-qwen4-max", name: "Qwen4-Max", context: 1_000_000, output: 100_000, images: true, reasoning: true, rate: 0.75, free: false },
+  { id: "sn-minimax-m4", name: "MiniMax-M4", context: 1_000_000, output: 262_144, images: true, reasoning: true, rate: 0.8, rateWas: 1, free: false },
+  { id: "sn-glm-5-3", name: "GLM-5.3", context: 1_000_000, output: 100_000, images: false, reasoning: true, rate: 0.75, free: false },
+  { id: "sn-kimi-k3-1-pro", name: "Kimi-K3.1-Pro", context: 1_000_000, output: 100_000, images: true, reasoning: true, rate: 1, free: false },
+  { id: "sn-glm-5-3-flash", name: "GLM-5.3-Flash", context: 1_000_000, output: 100_000, images: true, reasoning: true, rate: 0.2, free: false },
+  { id: "sn-deepseek-v4-1-flash-1017", name: "DeepSeek-V4.1-Flash-1017", context: 1_000_000, output: 100_000, images: true, reasoning: true, rate: 0.25, free: false },
 ]
 
 // ---- JWT helpers ------------------------------------------------------------
@@ -599,9 +702,8 @@ function parseCatalog(payload) {
       })
     }
   }
-  if (!seen.has("raccoon-chat-ml-5-5")) {
-    out.push({ id: "raccoon-chat-ml-5-5", name: "Raccoon Chat (默认)", context: 180_000, output: 80_000, images: false, reasoning: true, rate: 1, free: false })
-  }
+  // 不硬编码追加"默认模型"：旧代码塞的 raccoon-chat-ml-5-5 实测 400
+  // (code 100004)，catalog 里也不存在。catalog 自己给全了 11 个模型。
   return out
 }
 
@@ -723,7 +825,10 @@ function rewriteSseModel(res, requestedModel, signInHeader) {
         const obj = JSON.parse(text)
         if (obj && typeof obj === "object" && "model" in obj) {
           obj.model = requestedModel
+          // body 被重新 JSON.stringify 成明文，原 content-encoding（gzip 等）
+          // 已不成立；不删下游会拿 gzip 去解一段明文（审计 BUG-C）。
           headers.delete("content-length")
+          headers.delete("content-encoding")
           return new Response(JSON.stringify(obj), { status: res.status, statusText: res.statusText, headers })
         }
       } catch {}
@@ -766,6 +871,7 @@ function rewriteSseModel(res, requestedModel, signInHeader) {
     }),
   )
   headers.delete("content-length")
+  headers.delete("content-encoding") // SSE 字节被逐行改写，原压缩流已失效
   return new Response(stream, { status: res.status, statusText: res.statusText, headers })
 }
 
@@ -822,23 +928,60 @@ async function claimDesktopOnboardingGrant(token) {
   return { points: 0, settled: false }
 }
 
-// allBills is the account's grant (income) bills. The endpoint caps a page
-// at 100 rows and ignores paging.offset; on a busy account the newest rows
-// are all spends, so the grants a balance is made of fall out of view and
-// the Credits window disappears. "type=income" asks the vendor for grants
-// only (daily/reward/topup), which is what the window is built from. A
-// vendor that refuses the filter keeps the old paged read.
+// allBills 读账号的发放（income）账单。审计 BUG-H：fork 原来只读 v1，
+// 而 v1 对 oauth 登录态会 403、单页封顶 100 且忽略 paging.offset（忙账号
+// 最新一页全是消费、发放被挤掉）。上游 0.1.27 与桌面客户端都改用 v2 +
+// next_cursor 翻页；这里同样以 v2 为准，v1 只作 v2 拒绝时的退路。
+const BILLS_V2_PAGES = 10
+const BILLS_V2_LIMIT = 200
+
+async function incomeBillsV2(token) {
+  const items = []
+  const keys = new Set()
+  const cursors = new Set()
+  let cursor = ""
+  for (let page = 0; page < BILLS_V2_PAGES; page++) {
+    const q = new URLSearchParams({ type: "income", "paging.limit": String(BILLS_V2_LIMIT) })
+    if (cursor) q.set("cursor", cursor)
+    const d = await apiGetJson(`/api/web/points/v2/bills?${q}`, token)
+    if (!Array.isArray(d?.items)) throw new Error("v2 积分账单没有 items")
+    for (const item of d.items) {
+      const k = billKey(item)
+      if (keys.has(k)) continue
+      keys.add(k)
+      items.push(item)
+    }
+    const next = d.next_cursor ?? d.paging?.next_cursor
+    const nextCursor = next == null ? "" : String(next)
+    if (!nextCursor || d.items.length === 0) return { items }
+    if (cursors.has(nextCursor)) return { items }
+    cursors.add(nextCursor)
+    cursor = nextCursor
+  }
+  return { items }
+}
+
 async function allBills(token) {
+  let first
+  try {
+    return await incomeBillsV2(token)
+  } catch (e) {
+    if (e?.signIn === "expired") throw e
+    first = e
+  }
   try {
     const income = await apiGetJson(`/api/web/points/v1/bills?type=income&paging.limit=200&paging.offset=0`, token)
     if (Array.isArray(income?.items)) return income
-  } catch {}
+  } catch (e) {
+    if (e?.signIn === "expired") throw e
+  }
   let bills = null
   for (const limit of [1000, 5000]) {
     bills = await apiGetJson(`/api/web/points/v1/bills?paging.limit=${limit}&paging.offset=0`, token)
     if (!Array.isArray(bills?.items) || bills.items.length < limit) break
   }
-  return bills
+  if (Array.isArray(bills?.items)) return bills
+  throw first
 }
 
 // availablePoints is the account's balance. /points/v1/balance answers 403,
@@ -1097,25 +1240,106 @@ function isCheckinGrantBill(item, today) {
   return !biz || biz === "daily_grant" || biz === "reward_grant"
 }
 
+// ---- 每日积分改为手动领取（上游 0.1.27 / plugins #2211、#2290）-------------
+// 2026-12-09 起小浣熊不再自动发每日积分：要在客户端或网页版点「领取积分」
+// 并过阿里云验证码。fork 原来无视 setting_info 的 daily_point_claim，直接
+// 报「今日已签到」——是假签到（审计 BUG-I）。插件不代过验证码，只提示 +
+// 在用量卡片上给一个打开网页版的按钮，让用户自己领。
+const DAILY_CLAIM_HINT =
+  "今日每日积分待领取：请在今天 24:00 前到小浣熊客户端或网页版（https://xiaohuanxiong.com/work）「资源用量 › 积分明细」点「每日积分领取」，完成验证后到账"
+const CLAIM_PAGE = "https://xiaohuanxiong.com/work"
+const CLAIM_ACTION = {
+  id: "daily-claim",
+  label: "Claim daily credits",
+  labels: { zh: "领取每日积分", "zh-TW": "領取每日積分", ja: "デイリーポイントを受け取る", de: "Tagespunkte abholen" },
+}
+const CLAIM_OPENED = {
+  message:
+    "Raccoon's web app is open in your browser. Signed in there as this account, press 「领取积分」 on the daily credits card, or 「每日积分领取」 under 「资源用量 › 积分明细」.",
+  messages: {
+    zh: "已在浏览器打开小浣熊网页版。确认登录的是这个账号，在每日积分卡片上点「领取积分」，或到「资源用量 › 积分明细」点「每日积分领取」。",
+    "zh-TW": "已在瀏覽器打開小浣熊網頁版。確認登入的是這個帳號，在每日積分卡片上點「领取积分」，或到「资源用量 › 积分明细」點「每日积分领取」。",
+    ja: "ブラウザで小浣熊のウェブ版を開きました。このアカウントでログインしていることを確かめて、デイリーポイントのカードの「领取积分」か、「资源用量 › 积分明细」の「每日积分领取」を押してください。",
+    de: "Raccoons Web-App ist im Browser geöffnet. Dort mit diesem Konto angemeldet, drücke 「领取积分」 auf der Karte der Tagespunkte oder 「每日积分领取」 unter 「资源用量 › 积分明细」.",
+  },
+}
+const CHECKIN_RECHECK_MS = 30 * 60_000
+
+const claimWaiting = new Map()
+const claimWaitFile = () => join(dirname(topBalanceFile()), "raccoon-daily-claim.json")
+
+function readClaimWaits() {
+  try {
+    const raw = JSON.parse(readFileSync(claimWaitFile(), "utf8"))
+    return raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {}
+  } catch {
+    return {}
+  }
+}
+
+function claimWaitsToday(account) {
+  if (!account) return false
+  if (!claimWaiting.has(account)) {
+    const day = readClaimWaits()[account]
+    claimWaiting.set(account, typeof day === "string" ? day : "")
+  }
+  return claimWaiting.get(account) === beijingTodayKey()
+}
+
+function setClaimWait(account, day) {
+  if (!account) return
+  claimWaiting.set(account, day)
+  try {
+    const file = claimWaitFile()
+    const all = readClaimWaits()
+    if ((all[account] ?? "") === day) return
+    if (day) all[account] = day
+    else delete all[account]
+    mkdirSync(dirname(file), { recursive: true })
+    const tmp = `${file}.${process.pid}.tmp`
+    writeFileSync(tmp, JSON.stringify(all))
+    renameSync(tmp, file)
+  } catch {}
+}
+
+function dailyClaimOf(info) {
+  const c = info?.daily_point_claim
+  if (!c || typeof c !== "object" || c.enabled !== true) return ""
+  return c.status === "claimable" || c.status === "claimed" ? c.status : ""
+}
+
+async function grantBillsToday(token, today) {
+  const bills = await allBills(token)
+  if (!Array.isArray(bills?.items)) throw new Error("积分账单没有 items")
+  return bills.items.filter((x) => isCheckinGrantBill(x, today))
+}
+
 const desktopOnboardingSettled = new Set()
 
 async function performCheckIn(a, save) {
   const token = a.access
   const today = beijingTodayKey()
 
-  // Snapshot today's grant bills before triggering setting_info so a second
-  // check-in on the same day reports "done" rather than "claimed" again.
+  // 调用前的今日发放账单快照：第二次签到报「已签到」而不是又报「已领取」。
   let beforeKeys = null
   try {
-    const before = await apiGetJson("/api/web/points/v1/bills?paging.limit=20&paging.offset=0", token)
-    const items = Array.isArray(before?.items) ? before.items : []
-    beforeKeys = new Set(items.filter((x) => isCheckinGrantBill(x, today)).map(billKey))
+    beforeKeys = new Set((await grantBillsToday(token, today)).map(billKey))
   } catch {}
 
-  await apiGetJson("/api/web/office/v3/setting_info", token, {
-    ...desktopHeaders(),
-    "X-Raccoon-Language": "zh",
-  })
+  // setting_info 的 daily_point_claim 决定今日积分要不要人工领取
+  // （2026-12-09 起厂商改为手动 + 验证码）。插件不代过验证码。
+  let claim = ""
+  try {
+    claim = dailyClaimOf(
+      await apiGetJson("/api/web/office/v3/setting_info", token, {
+        ...desktopHeaders(),
+        "X-Raccoon-Language": "zh",
+      }),
+    )
+  } catch (e) {
+    if (e?.signIn === "expired") throw e
+  }
+  setClaimWait(usageAccount(a), claim === "claimable" ? today : "")
 
   let onboardingPts = 0
   const accountKey = a?.uid || a?.accountId || a?.access
@@ -1124,65 +1348,59 @@ async function performCheckIn(a, save) {
     const grant = await claimDesktopOnboardingGrant(token)
     onboardingPts = grant.points
     if (grant.settled) {
-      if (a?.source === "desktop") {
-        desktopOnboardingSettled.add(accountKey)
-      } else if (save) {
-        await save({ ...a, onboardingSettled: true }).catch(() => {})
-      }
+      if (a?.source === "desktop") desktopOnboardingSettled.add(accountKey)
+      else if (save) await save({ ...a, onboardingSettled: true }).catch(() => {})
     }
   }
 
-  // If the before-snapshot of bills could not be read, avoid false positives
-  // from historical bills or repeating popup grants, while still reporting an
-  // onboarding grant that this call just claimed.
-  if (!beforeKeys) {
+  let after
+  try {
+    after = await grantBillsToday(token, today)
+  } catch (e) {
+    if (e?.status === 401) throw e
     if (onboardingPts > 0) {
-      return {
-        outcome: "claimed",
-        credit: onboardingPts,
-        message: `桌面端首次登录奖励 +${onboardingPts}`,
-      }
+      return { outcome: "claimed", credit: onboardingPts, message: `桌面端首次登录奖励 +${onboardingPts}` + (claim === "claimable" ? `；${DAILY_CLAIM_HINT}` : "") }
     }
-    return {
-      outcome: "done",
-      message: "今日已签到",
-    }
+    if (claim === "claimable") return { outcome: "captcha", message: DAILY_CLAIM_HINT }
+    if (claim === "claimed") return { outcome: "done", message: "今日每日积分已领取" }
+    return { outcome: "failed", message: `读不到积分账单，无法确认今日是否已签到：${e?.message ?? String(e)}` }
   }
 
-  const bills = await apiGetJson("/api/web/points/v1/bills?paging.limit=20&paging.offset=0", token)
   let newlyGranted = 0
   let hasNewRewardBill = false
   const names = []
-  const items = Array.isArray(bills?.items) ? bills.items : []
-  items.forEach((item) => {
-    if (!isCheckinGrantBill(item, today)) return
-    if (beforeKeys.has(billKey(item))) return
-    const pts = Math.floor(Number(item?.points) || 0)
-    newlyGranted += pts
-    if (String(item?.biz_type ?? "") === "reward_grant") hasNewRewardBill = true
-    const ev = String(item?.event_name || "积分发放")
-    if (!names.includes(ev)) names.push(ev)
-  })
-
-  // Sum daily check-in bills and the one-time onboarding grant when both land
-  // in one call, unless the onboarding grant is already present as a new
-  // reward_grant bill in /points/v1/bills (which would double-count it).
+  if (beforeKeys) {
+    after.forEach((item) => {
+      if (beforeKeys.has(billKey(item))) return
+      const pts = Math.floor(Number(item?.points) || 0)
+      newlyGranted += pts
+      if (String(item?.biz_type ?? "") === "reward_grant") hasNewRewardBill = true
+      const ev = String(item?.event_name || "积分发放")
+      if (!names.includes(ev)) names.push(ev)
+    })
+  }
   if (onboardingPts > 0 && !hasNewRewardBill) {
     newlyGranted += onboardingPts
     if (!names.includes("桌面端首次登录奖励")) names.push("桌面端首次登录奖励")
   }
 
-  const totalCredit = newlyGranted
-  if (totalCredit > 0) {
+  if (newlyGranted > 0) {
     return {
       outcome: "claimed",
-      credit: totalCredit,
-      message: `${names.join(" + ") || "今日积分"} +${totalCredit}`,
+      credit: newlyGranted,
+      message: `${names.join(" + ") || "今日积分"} +${newlyGranted}` + (claim === "claimable" ? `；${DAILY_CLAIM_HINT}` : ""),
     }
   }
+  // 修复 BUG-I：厂商说要人工领取，就报「待领取 + 去哪领」，绝不假报「今日已签到」
+  if (claim === "claimable") return { outcome: "captcha", message: DAILY_CLAIM_HINT }
+  if (claim === "claimed") return { outcome: "done", message: "今日每日积分已领取" }
+  if (after.some((item) => String(item?.biz_type ?? "") === "daily_grant")) {
+    return { outcome: "done", message: "今日已签到" }
+  }
   return {
-    outcome: "done",
-    message: "今日已签到",
+    outcome: "inactive",
+    message: "今日每日积分未入账：收入账单里还没有今天的每日发放（daily_grant）",
+    until: new Date(Date.now() + CHECKIN_RECHECK_MS).toISOString(),
   }
 }
 
@@ -1620,16 +1838,14 @@ export const RaccoonAuthPlugin = async ({ client, magpie } = {}) => {
             }
 
             const sendOnce = (cred, attempt = 0) => {
-              const headers = new Headers(init?.headers ?? req?.headers)
-              const session = sessionFor(headers, parsedBody, cred?.uid || cred?.accountId || "")
-              headers.delete(RACCOON_SESSION_HEADER)
-              headers.delete("x-api-key")
-              headers.delete("content-length")
+              // 会话 id 从入站头读（宿主/agent 可能给了），但出网头只发桌面客户端
+              // 自己那组：入站的 User-Agent / X-Forwarded-For / X-Magpie-* 一律不带。
+              // 审计 BUG-G：非官方客户端头正是 200109 限制的触发条件之一。
+              const inbound = new Headers(init?.headers ?? req?.headers)
+              const session = sessionFor(inbound, parsedBody, cred?.uid || cred?.accountId || "")
+              const headers = new Headers(clientChatHeaders())
               headers.set("Authorization", "Bearer " + cred.access)
-              headers.set("Content-Type", "application/json")
-              headers.set("Accept", "*/*")
               headers.set("X-RACCOON-Call-Kind", "session_turn")
-              // 重试出去的请求带上尝试序号，便于上游与日志分辨
               if (attempt > 0) headers.set("X-RACCOON-Retry-Attempt", String(attempt))
               if (session) {
                 headers.set("X-RACCOON-Session-ID", session)
@@ -1697,6 +1913,15 @@ export const RaccoonAuthPlugin = async ({ client, magpie } = {}) => {
                 } catch {}
               }
 
+              // 账号被小浣熊临时限制（200109）：不本地重试，原样带厂商文案 +
+              // Retry-After 10800，让 magpie 休息 3 小时（审计 BUG-E）。
+              const signInNow = res.status === 401 ? "expired" : didRenew ? "renewed" : "kept"
+              const restricted = await restrictedAnswer(res, signInNow)
+              if (restricted) {
+                breakerReset(accountKey)
+                return restricted
+              }
+
               const tr = classifyTransient(res.status)
               if (tr.transient && attempt < maxRetries) {
                 // 断流式请求体不重试：上游可能已经开始生成并计费
@@ -1723,9 +1948,11 @@ export const RaccoonAuthPlugin = async ({ client, magpie } = {}) => {
                 res = withHeader(res, "Retry-After", String(secs))
               }
 
-              // 结果记账：成功清零；失败进熔断计数
+              // 结果记账：成功清零；只有上游忙/限流（429/5xx）才进熔断计数。
+              // 审计 BUG-F：400/403/404 是用户参数或模型级错误，连败 5 次会
+              // 把正常账号本地熔断，第 6 个完全合法的请求被 429 拒绝。
               if (res.ok) breakerReset(accountKey)
-              else breakerRecord(accountKey)
+              else if (classifyTransient(res.status).transient || res.status >= 500) breakerRecord(accountKey)
 
               res = await clarifyError(res, attempt)
               break
@@ -1761,6 +1988,8 @@ export const RaccoonAuthPlugin = async ({ client, magpie } = {}) => {
             // The card's name: the phone when the record has one, else what
             // the account is called (an older record has no phone).
             user: a.cardName || a.accountId || a.name || a.uid,
+            // 今日积分要人工领取时给卡片按钮（宿主支持才给；老宿主/OpenCode 忽略）
+            ...(magpie?.cardActions && claimWaitsToday(usageAccount(a)) ? { actions: [CLAIM_ACTION] } : {}),
             signIn: didRenew ? "renewed" : "kept",
           }
         } catch (e) {
@@ -1769,6 +1998,12 @@ export const RaccoonAuthPlugin = async ({ client, magpie } = {}) => {
             signIn: e?.signIn === "expired" ? "expired" : "kept",
           }
         }
+      },
+      // 卡片按钮：只在用户点击时打开小浣熊网页版，验证码由厂商页面自己跑。
+      // 插件不发 prepare / captcha / claim 任何请求。
+      async action(getAuth, provider, { id } = {}) {
+        if (id !== CLAIM_ACTION.id) throw new Error(`Raccoon's card has no action ${JSON.stringify(String(id))}`)
+        return { url: CLAIM_PAGE, ...CLAIM_OPENED }
       },
       async checkin(getAuth) {
         const auth = await getAuth()
@@ -1833,6 +2068,13 @@ export const _internal = {
   rewriteSseModel,
   beijingTodayKey,
   billKey,
+  clientChatHeaders,
+  restrictedSaid,
+  restrictedAnswer,
+  dailyClaimOf,
+  claimWaitsToday,
+  setClaimWait,
+  incomeBillsV2,
   renewToken,
   desktopPlatform,
   desktopOnboardingSettled,

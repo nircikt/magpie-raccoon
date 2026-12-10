@@ -1,22 +1,33 @@
-// src/body-slim.mjs —— 请求体无损瘦身（默认开，可关）
+// src/body-slim.mjs —— 请求体"真·无损"瘦身（默认开，可关）
 //
 // 小浣熊按输入 token 计积分（2026-12-07 实测：25k prompt → 1 积分、80k prompt → 4 积分），
 // 网关无会话记忆（两轮独立请求第二轮回空）→ 历史必须全量携带，不能截断。
-// 这里只做「可证明重复字节」的折叠：删除的内容逐字节等于保留的内容，
-// 丢的是纯重复，不是信息。规则：
-//   ① 相邻消息完全相同（同 role 同 content）→ 只留一条
+// 这里只做"可证明重复字节"的折叠：删除的内容逐字节等于保留的内容。
+//
+// 2026-12-10 修复（审计 BUG-A）：原实现只比较 role + content，漏掉 tool_calls /
+// tool_call_id / name / function_call / refusal。两条 content 相同但 tool_call_id
+// 不同的 tool 消息被当成重复删掉一条，上游 tool_call_id 找不到结果 → 工具链断裂；
+// 整段重复规则（前半==后半）又把合法的两段式对话砍半。现在：
+//   ① 相邻消息"语义全等"（所有影响上游行为的字段一致）→ 只留一条
 //   ② 多份完全相同的 system/developer 消息 → 只留一份
-//   ③ 消息数组恰好「前半段 == 后半段」（整体重复粘贴，magpie#3654 类）→ 砍半
+//   ③ 删掉整段砍半规则：A/B/A/B 是合法的两轮对话，不是可证重复
 // 快路径：请求体小于 minBytes（默认 1024 字节）直接返回 null，不解析。
 
+// 影响上游行为的字段全部纳入 key；用 ??null 归一化 undefined，避免
+// JSON.stringify({a:undefined}) 变成 "{}" 造成误等。
 function messageKey(message) {
-  const role = String(message?.role ?? "")
-  let content = ""
-  if (typeof message?.content === "string") content = message.content
-  else if (Array.isArray(message?.content) || (message?.content && typeof message.content === "object")) {
-    content = JSON.stringify(message.content)
-  }
-  return role + "\u0000" + content
+  if (!message || typeof message !== "object") return JSON.stringify(String(message))
+  const { role, content, tool_calls, tool_call_id, name, function_call, refusal, partial } = message
+  return JSON.stringify([
+    role ?? null,
+    content ?? null,
+    tool_calls ?? null,
+    tool_call_id ?? null,
+    name ?? null,
+    function_call ?? null,
+    refusal ?? null,
+    partial ?? null,
+  ])
 }
 
 /** 纯函数：折叠可证明重复的消息。返回新数组或原数组（引用相等 = 没改动）。 */
@@ -32,7 +43,7 @@ export function dedupeMessages(messages) {
     const key = messageKey(message)
     const isSystem = message?.role === "system" || message?.role === "developer"
     if (key === prevKey) {
-      changed = true // ① 相邻重复
+      changed = true // ① 相邻语义全等
       continue
     }
     if (isSystem) {
@@ -44,22 +55,6 @@ export function dedupeMessages(messages) {
     }
     out.push(message)
     prevKey = key
-  }
-
-  // ③ 整段重复：数组恰好前半 == 后半 → 留前半
-  if (out.length >= 4 && out.length % 2 === 0) {
-    const half = out.length / 2
-    let duplicated = true
-    for (let i = 0; i < half; i++) {
-      if (messageKey(out[i]) !== messageKey(out[i + half])) {
-        duplicated = false
-        break
-      }
-    }
-    if (duplicated) {
-      out.length = half
-      changed = true
-    }
   }
 
   return changed ? out : messages

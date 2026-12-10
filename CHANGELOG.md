@@ -1,4 +1,4 @@
-# CHANGELOG — cat-clash/magpie-raccoon
+# CHANGELOG — nircikt/magpie-raccoon
 
 fork of `magpie-community/plugins` `packages/raccoon`（@magpie-community/opencode-raccoon-auth）。
 
@@ -31,6 +31,27 @@ fork of `magpie-community/plugins` `packages/raccoon`（@magpie-community/openco
 ### 参数
 
 全部环境变量调用时读取，改完对下一个请求生效，不需要重启宿主。见 README「解限流」表格。
+
+## 0.2.1 — 请求体无损瘦身（2026-12-07）
+
+- 新增 `src/body-slim.mjs`：网关无会话记忆，历史必须全量携带；只折叠"可证明重复字节"（相邻重复 / 重复 system / 整段重复粘贴），默认阈值 1KB，可用 `body_dedupe` 选项关闭。
+- 端到端（经本机网关 3425，限免模型）：相同 1.2KB system → `in=310`，不同 → `in=1210`，省 900 token/次。
+- `package.json` 显示名改为「商汤小浣熊raccoon」（0.3.0，commit `02f2540`），仓库地址旧名 `cat-clash` → `nircikt`（正确账号 `nircikt`）。
+
+## 0.3.1 — 全面自检修复（2026-12-10，本地未推）
+
+按 `dsh-plugin-dev` 契约逐项自检，修掉 8 类已复现缺陷：
+
+1. **无损瘦身真无损**：旧 key 只有 `role+content`，丢掉 `tool_call_id` / `tool_calls` / `name` / `function_call`；两条 tool 结果被折叠成一条会断工具链，合法 A/B/A/B 对话被砍半。新 key 纳入全部语义字段，**删除整段砍半规则**。
+2. **静态兜底模型**：移除 4 个实测 400 `param model unsupport` 的死 id（`raccoon-8c4485` / `sn-kimi-k3` / `sn-deepseek-v4-1-flash` / `raccoon-chat-ml-5-5`），换成 catalog 全量 11 个实测 200 的模型；`parseCatalog()` 不再硬编码注入默认模型。
+3. **桌面客户端出网头**：新增 `clientChatHeaders()`，不再把宿主/agent 的 `User-Agent: dsh-agent/...`、`X-Forwarded-For` 原样转发给上游；补上 `x-client-name: @raccoon/office-desktop`、`X-Stainless-*` 等官方客户端头（账号限制码 200109 的触发原因之一）。
+4. **账号限制正确休息**：`200109`（HTTP 429，约 3h）不再本地退避重试 3 次；保留厂商文案，回 `Retry-After: 10800` + `resets_at`，让宿主休息 3 小时。
+5. **熔断分类**：400/403/404 等用户级错误不再进熔断计数（原来连败 5 次会把正常账号本地熔断）；429/5xx 照旧。
+6. **改写响应头**：JSON / SSE 改写 model 后同步删 `content-encoding`（原来留着 gzip 标记却发明文，下游解压必炸）。
+7. **积分账单 v2**：usage 优先 `/points/v2/bills?type=income` + `next_cursor` 翻页，v1 作退路（v1 封顶 100 行且忽略 offset，oauth 下 403）。
+8. **手动领取每日积分**：识别 `setting_info.daily_point_claim`，`claimable` 时报「待领取 + 去哪领」而不是假报「今日已签到」；用量卡片加「领取每日积分」按钮（`action()` 打开小浣熊网页版，验证码由厂商页面完成，插件不代领）。
+
+测试：`resilience.test.mjs` 13/13、`tests/body-slim.test.mjs` 10/10、`tests/audit-fixes.test.mjs` 9/9，共 32/32 全过（全部离线 stub fetch）。`package.json.files` 补 `src/body-slim.mjs`，避免 npm 发布漏文件。
 
 ## 上游版本历史
 

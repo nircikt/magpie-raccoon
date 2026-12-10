@@ -26,12 +26,32 @@ test("② 多份相同 system 只留一份", () => {
   assert.equal(out[0].content, "你是助手")
 })
 
-test("③ 整体重复（前半==后半）砍半", () => {
+test("③ 整段重复的两轮对话不再被砍半（修复：A/B/A/B 是合法对话）", () => {
   const m = [
     { role: "user", content: "Q1" },
     { role: "assistant", content: "A1" },
     { role: "user", content: "Q1" },
     { role: "assistant", content: "A1" },
+  ]
+  assert.equal(dedupeMessages(m).length, 4)
+})
+
+test("④ tool 结果内容相同但 tool_call_id 不同，绝不折叠（修复）", () => {
+  const m = [
+    { role: "assistant", content: "", tool_calls: [
+      { id: "a", type: "function", function: { name: "read", arguments: "{}" } },
+      { id: "b", type: "function", function: { name: "read", arguments: "{}" } },
+    ] },
+    { role: "tool", tool_call_id: "a", content: "SAME" },
+    { role: "tool", tool_call_id: "b", content: "SAME" },
+  ]
+  assert.equal(dedupeMessages(m).length, 3, "两条 tool 结果都要保留")
+})
+
+test("⑤ 相邻 assistant tool_calls 内容相同但 id 不同，绝不折叠", () => {
+  const m = [
+    { role: "assistant", content: "", tool_calls: [{ id: "a", type: "function", function: { name: "x", arguments: "{}" } }] },
+    { role: "assistant", content: "", tool_calls: [{ id: "b", type: "function", function: { name: "x", arguments: "{}" } }] },
   ]
   assert.equal(dedupeMessages(m).length, 2)
 })
