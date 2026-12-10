@@ -81,6 +81,44 @@ async function restrictedAnswer(res, signInState) {
   )
 }
 
+// 上游 HTTP 200 藏业务码：厂商的 auth/points API 就是这个信封（code!==0 即
+// 失败，200001/200003 登录过期，200109 账号限制）。chat 路径不归一的话，
+// 错误信封会被当 200 成功透传：provider test 假 ✓、AI SDK 空回复、过期账号
+// 永远不被标记（skill A1/F3）。OpenAI 形状的成功体没有 code 字段，不受影响。
+const ENVELOPE_SUCCESS_CODES = new Set(["0", "200"])
+async function normalizeEnvelope(res) {
+  if (res.status !== 200) return res
+  const ct = (res.headers.get("content-type") || "").toLowerCase()
+  if (!ct.includes("application/json")) return res
+  let text = ""
+  try {
+    text = await res.clone().text()
+  } catch {
+    return res
+  }
+  let payload = null
+  try {
+    payload = JSON.parse(text)
+  } catch {
+    return res
+  }
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return res
+  const raw = payload.code ?? payload.error?.code
+  if (raw == null) return res
+  const code = String(raw).trim()
+  if (!/^-?\d+$/.test(code) || ENVELOPE_SUCCESS_CODES.has(code)) return res
+  res.body?.cancel().catch(() => {})
+  const num = Number(code)
+  const status = num === 200001 || num === 200003 ? 401 : num === RESTRICTED_CODE ? 429 : num === 100004 ? 400 : 502
+  const message = vendorErrorText(payload, `code=${code}`)
+  const headers = { "Content-Type": "application/json" }
+  if (status === 401) headers["X-Magpie-Sign-In"] = "expired"
+  return new Response(
+    JSON.stringify({ error: { message, type: status === 401 ? "authentication_error" : "api_error", code: num } }),
+    { status, headers },
+  )
+}
+
 const desktopPlatform = (plat = process.platform) => (plat === "darwin" ? "desktop-mac" : "desktop-windows")
 const desktopHeaders = () => ({
   "X-Client-Platform": desktopPlatform(),
@@ -357,8 +395,12 @@ function readDesktopAuth() {
 
 // ---- Token refresh (single-flight) ------------------------------------------
 
-const renewing = new Map()
-const renewed = new Map()
+// 挂 globalThis（陷阱 #90）：同一进程里「网关对话」与「GUI 模型测试」各加载
+// 一份模块，模块级 Map 会让两份各自发起刷新——同一个 refresh_token 被并发
+// 花两次，若厂商轮换一次性 refresh token 就直接掉线。
+const renewState = (globalThis.__magpieRaccoonRenew ??= { renewing: new Map(), renewed: new Map() })
+const renewing = renewState.renewing
+const renewed = renewState.renewed
 
 async function callRefreshApi(refreshToken) {
   const res = await fetch(`${authBase()}/refresh`, {
@@ -387,7 +429,11 @@ async function callRefreshApi(refreshToken) {
   if (!access) {
     const msg = vendorErrorText(payload, "未返回新 Token")
     const err = new Error(`商汤小浣熊刷新 Token 失败: ${msg}`)
-    err.signIn = "expired"
+    err.status = res.status
+    // 200 信封没给 token：只有精确的登录失效码才标 expired；其它业务码
+    // （限流/风控）保留凭据让宿主下次重试（与 4xx 分类同一原则）。
+    const c = Number(payload?.code)
+    if (c === 200001 || c === 200003) err.signIn = "expired"
     throw err
   }
   const refresh = stripBearer(data?.refresh_token) || refreshToken
@@ -398,7 +444,7 @@ async function callRefreshApi(refreshToken) {
   return { access, refresh, expires, ...(uid ? { uid } : {}), ...(name ? { name } : {}) }
 }
 
-async function renewToken(a, save) {
+async function renewToken(a, save, client) {
   const key = a.refresh
   const done = renewed.get(key)
   if (done && Date.now() - done.at < KEEP_RENEWED_MS) {
@@ -409,7 +455,16 @@ async function renewToken(a, save) {
   let r = renewing.get(key)
   if (!r) {
     r = (async () => {
-      const next = await callRefreshApi(a.refresh)
+      // 跨进程串行：宿主提供 auth.lock 时，同一个 provider 的刷新排队执行，
+      // 防止多个 plugin host 进程同时花同一个 refresh_token（双花）��
+      // 结果从闭包拿，不依赖 lock 的返回值形状。
+      let next
+      const run = async () => {
+        next = await callRefreshApi(a.refresh)
+        return next
+      }
+      if (typeof client?.auth?.lock === "function") await client.auth.lock({ path: { id: PROVIDER_ID } }, run)
+      else await run()
       renewed.set(key, { next, at: Date.now() })
       return next
     })().finally(() => renewing.delete(key))
@@ -506,11 +561,15 @@ async function currentAuth(client, auth, force = false) {
     err.signIn = "expired"
     throw err
   }
-  const next = await renewToken(a, async (updated) => {
-    try {
-      await client?.auth?.set?.({ path: { id: PROVIDER_ID }, body: updated })
-    } catch {}
-  })
+  const next = await renewToken(
+    a,
+    async (updated) => {
+      try {
+        await client?.auth?.set?.({ path: { id: PROVIDER_ID }, body: updated })
+      } catch {}
+    },
+    client,
+  )
   return { a: next, didRenew: true }
 }
 
@@ -827,6 +886,16 @@ function streamIdleMs() {
   return Number.isFinite(n) && n >= 0 ? Math.floor(n) : 120_000
 }
 
+// 总时长上限（第三轮自检 P2）：空闲看门狗只防「不发数据」，防不住
+// 「一直发非 data: 帧/心跳」的上游——idle 每次都续上，流可以挂到天荒地老。
+// 绝对截止兜住这一类：RACCOON_STREAM_TOTAL_MS 默认 600s，0 关掉。
+function streamTotalMs() {
+  const raw = String(process.env.RACCOON_STREAM_TOTAL_MS ?? "").trim()
+  if (!raw) return 600_000
+  const n = Number(raw)
+  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : 600_000
+}
+
 function rewriteSseModel(res, requestedModel, signInHeader, wantsStream = false, idleMsOverride) {
   const headers = new Headers(res.headers)
   headers.set("X-Magpie-Sign-In", signInHeader)
@@ -886,8 +955,10 @@ function rewriteSseModel(res, requestedModel, signInHeader, wantsStream = false,
   const dec = new TextDecoder()
   const enc = new TextEncoder()
   const idleMs = Number.isFinite(idleMsOverride) ? Math.max(0, Math.floor(idleMsOverride)) : streamIdleMs()
+  const totalMs = streamTotalMs()
   let buf = ""
   let idleTimer = null
+  let totalTimer = null
   let idleCtl = null
   // 只有真正的 data: 帧才算「上游还在干活」；`: keepalive` 注释行不续期，
   // 否则上游一直发心跳就能绕过看门狗（skill C4）。
@@ -900,6 +971,14 @@ function rewriteSseModel(res, requestedModel, signInHeader, wantsStream = false,
       } catch {}
     }, idleMs)
     idleTimer.unref?.()
+  }
+  const kill = (reason) => {
+    if (idleTimer) clearTimeout(idleTimer)
+    if (totalTimer) clearTimeout(totalTimer)
+    idleTimer = totalTimer = null
+    try {
+      idleCtl?.error(new Error(reason))
+    } catch {}
   }
   const rewriteLine = (line) => {
     if (!line.startsWith("data:")) return line
@@ -919,6 +998,12 @@ function rewriteSseModel(res, requestedModel, signInHeader, wantsStream = false,
       start(controller) {
         idleCtl = controller
         armIdle()
+        if (totalMs) {
+          totalTimer = setTimeout(() => {
+            kill(`商汤小浣熊上游流式回答超过 ${Math.round(totalMs / 1000)}s 总时长上限，已中断（RACCOON_STREAM_TOTAL_MS 可调）`)
+          }, totalMs)
+          totalTimer.unref?.()
+        }
       },
       transform(chunk, controller) {
         buf += dec.decode(chunk, { stream: true })
@@ -930,6 +1015,7 @@ function rewriteSseModel(res, requestedModel, signInHeader, wantsStream = false,
       },
       flush(controller) {
         if (idleTimer) clearTimeout(idleTimer)
+        if (totalTimer) clearTimeout(totalTimer)
         buf += dec.decode()
         if (buf) controller.enqueue(enc.encode(rewriteLine(buf.replace(/\r$/, ""))))
       },
@@ -1290,6 +1376,29 @@ async function queryUsage(token, account = "") {
 
 function usageAccount(a) {
   return String(a?.accountId || a?.uid || a?.phone || a?.name || "")
+}
+
+// usage 缓存（skill §4：成功 60s、失败 5s）：GUI 轮询 + 多 host 进程各自
+// 调 usage() 时，不缓存就是每个卡片刷新打 3+ 个厂商 API——「异常调用」
+// 限制码 200109 的触发条件之一。挂 globalThis 让同进程多份模块共享。
+const usageCache = (globalThis.__magpieRaccoonUsage ??= new Map())
+const USAGE_OK_TTL_MS = 60_000
+const USAGE_ERR_TTL_MS = 5_000
+async function cachedQueryUsage(token, account) {
+  const hit = usageCache.get(account)
+  if (hit && Date.now() - hit.at < (hit.ok ? USAGE_OK_TTL_MS : USAGE_ERR_TTL_MS)) {
+    if (hit.ok) return hit.result
+    throw hit.err
+  }
+  try {
+    const result = await queryUsage(token, account)
+    usageCache.set(account, { ok: true, result, at: Date.now() })
+    return result
+  } catch (err) {
+    // expired 不缓存：刷新重试后要真读一遍，不能把过期错误钉住 5s
+    if (err?.signIn !== "expired") usageCache.set(account, { ok: false, err, at: Date.now() })
+    throw err
+  }
 }
 
 function billKey(item) {
@@ -1973,7 +2082,7 @@ export const RaccoonAuthPlugin = async ({ client, magpie } = {}) => {
                 res = await sendOnce(a, attempt)
               } catch (e) {
                 if (isAbortError(e) || init?.signal?.aborted || req?.signal?.aborted) throw e
-                // 网络层错误（连接重置/DNS 等）：瞬态，退避重试
+                // 网��层错误（连接重置/DNS 等）：瞬态，退避重试
                 if (attempt < maxRetries) {
                   attempt += 1
                   await sleep(backoffMs(attempt))
@@ -1982,18 +2091,26 @@ export const RaccoonAuthPlugin = async ({ client, magpie } = {}) => {
                 throw e
               }
 
+              // 200 + JSON 业务信封归一（code!==0 → 真实错误状态码）
+              res = await normalizeEnvelope(res)
+
               if (res.status === 401 && a.refresh && a.source !== "desktop" && !didRenew) {
                 try {
                   const retryAuth = await currentAuth(client, a, true)
                   a = retryAuth.a
                   didRenew = true
-                  res = await sendOnce(a, attempt)
+                  const again = await sendOnce(a, attempt)
+                  res.body?.cancel().catch(() => {})
+                  res = await normalizeEnvelope(again)
                 } catch {}
               }
 
               // 账号被小浣熊临时限制（200109）：不本地重试，原样带厂商文案 +
               // Retry-After 10800，让 magpie 休息 3 小时（审计 BUG-E）。
-              const signInNow = res.status === 401 ? "expired" : didRenew ? "renewed" : "kept"
+              // 401 判 expired 的前提是「凭据没换新过」：已经刷新成功拿到新
+              // token 仍被 401 拒绝，说明问题在上游/代理而不是登录态——标
+              // expired 会把有效凭据的用户踢去重新登录（第三轮自检 P1）。
+              const signInNow = res.status === 401 && !didRenew ? "expired" : didRenew ? "renewed" : "kept"
               const restricted = await restrictedAnswer(res, signInNow)
               if (restricted) {
                 breakerReset(accountKey)
@@ -2007,6 +2124,8 @@ export const RaccoonAuthPlugin = async ({ client, magpie } = {}) => {
                   attempt += 1
                   if (res.status === 429) retried429 += 1
                   const waitMs = retryAfterMsOf(res) || backoffMs(attempt)
+                  // 丢弃的响应 body 要显式取消，否则重试风暴下连接一直挂着
+                  res.body?.cancel().catch(() => {})
                   await sleep(waitMs)
                   continue
                 }
@@ -2029,7 +2148,9 @@ export const RaccoonAuthPlugin = async ({ client, magpie } = {}) => {
               break
             }
 
-            const signInState = res.status === 401 ? "expired" : didRenew && res.ok ? "renewed" : "kept"
+            // 同 signInNow：新 token 仍 401 → kept（上游/代理问题），不踢登录
+            const signInState =
+              res.status === 401 && !didRenew ? "expired" : didRenew && res.ok ? "renewed" : "kept"
             return rewriteSseModel(res, requestedModel, signInState, wantsStream)
           },
         }
@@ -2043,13 +2164,13 @@ export const RaccoonAuthPlugin = async ({ client, magpie } = {}) => {
           let { a, didRenew } = await currentAuth(client, auth)
           let result
           try {
-            result = await queryUsage(a.access, usageAccount(a))
+            result = await cachedQueryUsage(a.access, usageAccount(a))
           } catch (e) {
             if (e?.status === 401 && a.refresh && a.source !== "desktop") {
               const retryAuth = await currentAuth(client, a, true)
               a = retryAuth.a
               didRenew = true
-              result = await queryUsage(a.access, usageAccount(a))
+              result = await cachedQueryUsage(a.access, usageAccount(a))
             } else {
               throw e
             }
@@ -2138,11 +2259,15 @@ export const _internal = {
   parseCallbackInput,
   rewriteSseModel,
   streamIdleMs,
+  streamTotalMs,
   beijingTodayKey,
   billKey,
   clientChatHeaders,
   restrictedSaid,
   restrictedAnswer,
+  normalizeEnvelope,
+  cachedQueryUsage,
+  usageCache,
   dailyClaimOf,
   claimWaitsToday,
   setClaimWait,

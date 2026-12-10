@@ -24,11 +24,20 @@ const envStr = (name, fallback) => {
 const isGlobalScope = (name) => envStr(name, "account").trim().toLowerCase() === "global"
 
 // ---- pacing：按账号分时间轴的最小出网间隔 -----------------------------------
-
+//
 // 并发的 pacingGate 通过每 scope 一条 promise 尾巴串行化：
 // 下一个请求在上一个放行后至少再等 MIN(+抖动) 才出网。
-const paceTails = new Map()
-const paceLastOut = new Map()
+//
+// 状态挂 globalThis（陷阱 #90）：magpie 的「网关对话」与「GUI 模型测试」
+// 各加载一份插件模块，模块级 Map 会让两条路各排各的队、彼此并发——
+// 节流层形同虚设，burst 直撞上游（200109 的触发条件）。
+const shared = (globalThis.__magpieRaccoonResilience ??= {
+  paceTails: new Map(),
+  paceLastOut: new Map(),
+  riskBuckets: new Map(),
+})
+const paceTails = shared.paceTails
+const paceLastOut = shared.paceLastOut
 
 export async function pacingGate(accountKey) {
   const minMs = Math.max(0, envNum("RACCOON_MIN_REQUEST_INTERVAL_MS", 800))
@@ -57,7 +66,7 @@ export async function pacingGate(accountKey) {
 //   - 冷却结束后的探测（半开）失败一次立即重开（fails 不清零，仍 ≥ 阈值）；
 //   - 只有探测成功才整体清零。
 
-const riskBuckets = new Map()
+const riskBuckets = shared.riskBuckets
 
 const riskKey = (accountKey) => (isGlobalScope("RACCOON_RISK_SCOPE") ? "*" : String(accountKey || "*"))
 

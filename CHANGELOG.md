@@ -67,6 +67,22 @@ fork of `magpie-community/plugins` `packages/raccoon`（@magpie-community/openco
 
 真机验证（真凭据直打上游）：非流式 200 `content:"好"`；流式 13 帧、`[DONE]` 齐全、`model` 已改写为 `raccoon/sn-glm-5-3-flash`、`content:"好"` + `reasoning_content` 33 字符。
 
+## 0.3.3 — 第三轮全面自检修复（2026-12-11）
+
+按 `dsh-plugin-dev` §8 再审 0.3.2，修掉 4 类缺陷 + 1 个错误分类口子：
+
+1. **200 + JSON 业务信封归一**（skill A1/F3）：厂商 auth/points API 的约定是 HTTP 200 + `code!==0` 即失败（200001/200003 登录过期、200109 账号限制），chat 路径原来完全不解析——错误信封被当 200 成功透传：`provider test` 假 ✓、AI SDK 空回复、过期账号永远不被标记；0.3.2 的 stream 折帧还会把错误信封折成 `data:` 帧静默吞掉。新增 `normalizeEnvelope()`：200001/200003→401+expired、200109→429（交给 `restrictedAnswer` 带 Retry-After 10800）、100004→400、其它非零码→502；成功码 0/"0"/200/"200" 与无 code 的 OpenAI 形状一律不动。401 刷新重试后的第二次响应同样归一。
+2. **刷新 single-flight 与节流状态挂 `globalThis`**（陷阱 #90）：magpie 的「网关对话」与「GUI 模型测试」各加载一份插件��块，模块级 Map 让两份各自发起刷新（同一 refresh_token 并发双花，厂商若轮换一次性 token 直接掉线）、各排各的节流队（burst 直撞上游，200109 触发条件）。`renewing`/`renewed`/`paceTails`/`paceLastOut`/`riskBuckets` 全部改挂 `globalThis.__magpieRaccoon*`，同进程多份模块共享。
+3. **刷新走宿主跨进程锁**：宿主提供 `client.auth.lock` 时，`callRefreshApi` 在锁内执行（结果从闭包拿，不依赖 lock 返回值形状），防多个 plugin host 进程同时花同一个 refresh_token。
+4. **usage 缓存**（skill §4：成功 60s、失败 5s）：GUI 轮询 + 多 host 进程原来每次卡片刷新打 3+ 个厂商 API；现在按账号缓存，expired 错误不缓存（刷新重试后要真读）。实测：第一次 3 个 API 调用，60s 内第二次 0 个。
+5. **刷新 200 信封无 token 的错误分类**：原来一律标 `expired`；现在只有精确失效码 200001/200003 才标，其它业务码（限流/风控）保留凭据让宿主重试——与 0.3.2 的 4xx 分类同一原则。
+6. **新 token 仍被 401 → `kept` 不再踢登录**：刷新成功拿到新 token 后重试仍 401，说明问题在上游/代理而不是登录态；原来一律标 `expired` 会把凭据有效的用户踢去重新登录。现在只有「凭据没换新过」的 401 才标 expired（无 refresh 或刷新失败）。
+7. **SSE 总时长上限**（`RACCOON_STREAM_TOTAL_MS`，默认 600s，0 关）：空闲看门狗只防「不发数据」，防不住「一直发心跳注释/非 data: 帧」的上游——idle 每次续上，流能挂到永远。绝对截止兜底，到点 `controller.error` 掐断并取消上游。
+
+附带：重试链丢弃的响应 body 显式 `cancel()`（401 重发前、瞬态重试 continue 前），重试风暴下不再挂着连接。
+
+测试：新增 `tests/audit-round3.test.mjs` 12 条（P/Q/Q2/R/S/T/U/V/W/W2/X/Y），全套 **53/53** 通过。真机：非流式 200 `content:"好"`；流式 65 帧含 `[DONE]`、model 已改写；usage 缓存首轮 3 调用、��轮 0 调用。
+
 ## 上游版本历史
 
 0.1.17 及更早见 [magpie-community/plugins](https://github.com/magpie-community/plugins) 与其 registry。
