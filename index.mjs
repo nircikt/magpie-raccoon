@@ -375,7 +375,11 @@ async function callRefreshApi(refreshToken) {
   if (!res.ok) {
     const msg = vendorErrorText(payload, `HTTP ${res.status}`)
     const err = new Error(`商汤小浣熊刷新 Token 失败: ${msg}`)
-    if (res.status >= 400 && res.status < 500) err.signIn = "expired"
+    err.status = res.status
+    // 只有 401/403 才是「这份 refresh_token 已失效」。429 是刷新端点被限流、
+    // 400 是本次参数问题、408 是超时：都还留着有效凭据，标 expired 会把
+    // 用户踢下线并让 magpie 停止续期（实测：429 → expired 后必须重新登录）。
+    if (res.status === 401 || res.status === 403) err.signIn = "expired"
     throw err
   }
   const data = payload?.data ?? {}
@@ -811,36 +815,92 @@ function runtimeModel(provider, m) {
 
 // ---- SSE model rewrite ------------------------------------------------------
 
-function rewriteSseModel(res, requestedModel, signInHeader) {
+const SSE_DONE_FRAME = "data: [DONE]\n\n"
+
+// 上游挂死（首字节后不再发 data:）时，透传的流会永远挂着：maxConcurrency
+// 默认 1，一个挂死的请求就把整个账号卡住，直到宿主超时。默认 120s 没有
+// 真正的 data: 帧就判死；RACCOON_STREAM_IDLE_MS=0 可关掉。
+function streamIdleMs() {
+  const raw = String(process.env.RACCOON_STREAM_IDLE_MS ?? "").trim()
+  if (!raw) return 120_000
+  const n = Number(raw)
+  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : 120_000
+}
+
+function rewriteSseModel(res, requestedModel, signInHeader, wantsStream = false, idleMsOverride) {
   const headers = new Headers(res.headers)
   headers.set("X-Magpie-Sign-In", signInHeader)
+  const ct = (headers.get("content-type") || "").toLowerCase()
+  const isJson = ct.includes("application/json")
+  const isSse = ct.includes("text/event-stream")
+
+  // 请求 stream:true 却收到 200 + JSON：客户端（AI SDK 一类）等的是 SSE 帧，
+  // 原样回 JSON 会被当成空回复（skill C1）。折成单帧 SSE + [DONE]。
+  if (wantsStream && isJson && res.status < 400) {
+    return (async () => {
+      const text = await res.text()
+      // res.text() 已解压，重建 body 必须连带删掉 content-encoding
+      headers.delete("content-length")
+      headers.delete("content-encoding")
+      headers.set("content-type", "text/event-stream; charset=utf-8")
+      let obj = null
+      try {
+        obj = JSON.parse(text)
+      } catch {}
+      if (!obj || typeof obj !== "object" || Array.isArray(obj)) {
+        const payload = String(text ?? "").trim()
+        return new Response(payload ? `data: ${payload}\n\n${SSE_DONE_FRAME}` : SSE_DONE_FRAME, {
+          status: res.status,
+          headers,
+        })
+      }
+      if (requestedModel && "model" in obj) obj.model = requestedModel
+      return new Response(`data: ${JSON.stringify(obj)}\n\n${SSE_DONE_FRAME}`, { status: res.status, headers })
+    })()
+  }
+
   if (!requestedModel || !res.body) {
     return new Response(res.body, { status: res.status, statusText: res.statusText, headers })
   }
-  const ct = (headers.get("content-type") || "").toLowerCase()
-  if (ct.includes("application/json")) {
+  if (isJson) {
     return (async () => {
       const text = await res.text()
+      // res.text() 已解压：只要重建了 body，原压缩标记就失效。旧代码只在
+      // 「JSON 里有 model 字段」时删它，没有 model 的错误信封会带着
+      // content-encoding: gzip 发明文（审计 BUG-C）。
+      headers.delete("content-length")
+      headers.delete("content-encoding")
       try {
         const obj = JSON.parse(text)
         if (obj && typeof obj === "object" && "model" in obj) {
           obj.model = requestedModel
-          // body 被重新 JSON.stringify 成明文，原 content-encoding（gzip 等）
-          // 已不成立；不删下游会拿 gzip 去解一段明文（审计 BUG-C）。
-          headers.delete("content-length")
-          headers.delete("content-encoding")
           return new Response(JSON.stringify(obj), { status: res.status, statusText: res.statusText, headers })
         }
       } catch {}
       return new Response(text, { status: res.status, statusText: res.statusText, headers })
     })()
   }
-  if (!ct.includes("text/event-stream")) {
+  if (!isSse) {
     return new Response(res.body, { status: res.status, statusText: res.statusText, headers })
   }
   const dec = new TextDecoder()
   const enc = new TextEncoder()
+  const idleMs = Number.isFinite(idleMsOverride) ? Math.max(0, Math.floor(idleMsOverride)) : streamIdleMs()
   let buf = ""
+  let idleTimer = null
+  let idleCtl = null
+  // 只有真正的 data: 帧才算「上游还在干活」；`: keepalive` 注释行不续期，
+  // 否则上游一直发心跳就能绕过看门狗（skill C4）。
+  const armIdle = () => {
+    if (!idleMs) return
+    if (idleTimer) clearTimeout(idleTimer)
+    idleTimer = setTimeout(() => {
+      try {
+        idleCtl?.error(new Error(`商汤小浣熊上游 ${Math.round(idleMs / 1000)}s 没有输出，已中断本次回答`))
+      } catch {}
+    }, idleMs)
+    idleTimer.unref?.()
+  }
   const rewriteLine = (line) => {
     if (!line.startsWith("data:")) return line
     const dataStr = line.slice(5).trim()
@@ -856,15 +916,20 @@ function rewriteSseModel(res, requestedModel, signInHeader) {
   }
   const stream = res.body.pipeThrough(
     new TransformStream({
+      start(controller) {
+        idleCtl = controller
+        armIdle()
+      },
       transform(chunk, controller) {
         buf += dec.decode(chunk, { stream: true })
         const lines = buf.split(/\r?\n/)
         buf = lines.pop() ?? ""
-        if (lines.length) {
-          controller.enqueue(enc.encode(lines.map(rewriteLine).join("\n") + "\n"))
-        }
+        if (!lines.length) return
+        if (lines.some((l) => l.startsWith("data:"))) armIdle()
+        controller.enqueue(enc.encode(lines.map(rewriteLine).join("\n") + "\n"))
       },
       flush(controller) {
+        if (idleTimer) clearTimeout(idleTimer)
         buf += dec.decode()
         if (buf) controller.enqueue(enc.encode(rewriteLine(buf.replace(/\r$/, ""))))
       },
@@ -1792,12 +1857,21 @@ export const RaccoonAuthPlugin = async ({ client, magpie } = {}) => {
           async fetch(input, init = {}) {
             const req = input instanceof Request ? input : null
             let bodyText = init?.body
-            if (bodyText === undefined && req) bodyText = await req.clone().text()
+            if (bodyText === undefined && req) {
+              // body 已被读过的 Request 再 clone() 会抛 TypeError；按「没有
+              // body」处理，别让一个畸形入参把整个请求打成异常。
+              try {
+                bodyText = await req.clone().text()
+              } catch {
+                bodyText = undefined
+              }
+            }
             let parsedBody = null
             try {
               parsedBody = typeof bodyText === "string" ? JSON.parse(bodyText) : null
             } catch {}
             const requestedModel = typeof parsedBody?.model === "string" ? parsedBody.model : ""
+            const wantsStream = parsedBody?.stream === true
 
             let a
             let didRenew = false
@@ -1844,6 +1918,10 @@ export const RaccoonAuthPlugin = async ({ client, magpie } = {}) => {
               const inbound = new Headers(init?.headers ?? req?.headers)
               const session = sessionFor(inbound, parsedBody, cred?.uid || cred?.accountId || "")
               const headers = new Headers(clientChatHeaders())
+              // 流式请求要按 SSE 协商：客户端头模板是 application/json，
+              // 不覆盖的话上游看到的是「非流式」，按 Accept 决策的网关会
+              // 直接回一坨 JSON（审计 BUG-G）。
+              if (wantsStream) headers.set("Accept", "text/event-stream")
               headers.set("Authorization", "Bearer " + cred.access)
               headers.set("X-RACCOON-Call-Kind", "session_turn")
               if (attempt > 0) headers.set("X-RACCOON-Retry-Attempt", String(attempt))
@@ -1924,14 +2002,7 @@ export const RaccoonAuthPlugin = async ({ client, magpie } = {}) => {
 
               const tr = classifyTransient(res.status)
               if (tr.transient && attempt < maxRetries) {
-                // 断流式请求体不重试：上游可能已经开始生成并计费
-                const wantsStream = (() => {
-                  try {
-                    return JSON.parse(bodyText)?.stream === true
-                  } catch {
-                    return false
-                  }
-                })()
+                // 流式请求体不重试：上游可能已经开始生成并计费
                 if (!wantsStream) {
                   attempt += 1
                   if (res.status === 429) retried429 += 1
@@ -1959,7 +2030,7 @@ export const RaccoonAuthPlugin = async ({ client, magpie } = {}) => {
             }
 
             const signInState = res.status === 401 ? "expired" : didRenew && res.ok ? "renewed" : "kept"
-            return rewriteSseModel(res, requestedModel, signInState)
+            return rewriteSseModel(res, requestedModel, signInState, wantsStream)
           },
         }
       },
@@ -2066,6 +2137,7 @@ export const _internal = {
   thinkingOf,
   parseCallbackInput,
   rewriteSseModel,
+  streamIdleMs,
   beijingTodayKey,
   billKey,
   clientChatHeaders,

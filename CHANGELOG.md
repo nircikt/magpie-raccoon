@@ -53,6 +53,20 @@ fork of `magpie-community/plugins` `packages/raccoon`（@magpie-community/openco
 
 测试：`resilience.test.mjs` 13/13、`tests/body-slim.test.mjs` 10/10、`tests/audit-fixes.test.mjs` 9/9，共 32/32 全过（全部离线 stub fetch）。`package.json.files` 补 `src/body-slim.mjs`，避免 npm 发布漏文件。
 
+## 0.3.2 — 第二轮全面自检修复（2026-12-10）
+
+按 `dsh-plugin-dev` §8 再审一遍 0.3.1，修掉 5 个已复现缺陷（前 3 个是 0.3.1 修复自身带出来的）：
+
+1. **刷新端点 429 不再把账号标成过期**：旧 `callRefreshApi` 对**任何** 4xx 都设 `signIn: "expired"`。刷新端点被限流（429）、参数错（400）、超时（408）时凭据其实还有效，却会让 magpie 停止续期并把用户踢下线，必须重新登录。现在只有 401/403 才标 `expired`，其余保留凭据并把状态码挂到 `err.status`。（实测证据：stub fetch 回 429 → 旧代码 `signIn: "expired"`，新代码 `undefined`。）
+2. **SSE 空闲看门狗**：旧代码把上游 body 原样透传，上游首字节后挂死就永远挂着。magpie `maxConcurrency` 默认 1，一个挂死请求能卡死整个账号。现在 120s 内没有**真正的 `data:` 帧**就中断本次回答；`: keepalive` 注释行不续期（防上游靠心跳绕过）。`RACCOON_STREAM_IDLE_MS` 可调，`0` 关闭。
+3. **错误 body 重建后删 `content-encoding`**：`clarifyError()` 只删了 `content-length`。`res.text()` 已解压，重建出来的却是明文，下游按 gzip 解必炸。`rewriteSseModel()` 的 JSON 分支同样只在「JSON 里有 model 字段」时删它——没有 model 字段的错误信封仍带 `content-encoding: gzip` 发明文。两处统一走 `withoutBodyHeaders()`。
+4. **`stream:true` 收到 200 + JSON 时折成 SSE**：客户端（AI SDK 一类）等的是 SSE 帧，上游异常返回一坨 JSON 会被当空回复。现在折成 `data: {...}` + `data: [DONE]`，`model` 同步改写成下游请求的 id。
+5. **流式请求按 SSE 协商 + 入参容错**：`clientChatHeaders()` 的 `Accept` 是 `application/json`，流式请求现在覆盖成 `text/event-stream`（按 Accept 决策的网关才不会回 JSON）；`req.clone().text()` 加了 try，body 已被读走的 Request 不再抛 `TypeError` 把整个请求打成异常。
+
+测试：新增 `tests/audit-round2.test.mjs` 9 条（I/J/K/L/L2/M/M2/N/O），全部离线 stub fetch。全套 **41/41** 通过（`resilience.test.mjs` 13 + `tests/body-slim.test.mjs` 10 + `tests/audit-fixes.test.mjs` 9 + `tests/audit-round2.test.mjs` 9）。
+
+真机验证（真凭据直打上游）：非流式 200 `content:"好"`；流式 13 帧、`[DONE]` 齐全、`model` 已改写为 `raccoon/sn-glm-5-3-flash`、`content:"好"` + `reasoning_content` 33 字符。
+
 ## 上游版本历史
 
 0.1.17 及更早见 [magpie-community/plugins](https://github.com/magpie-community/plugins) 与其 registry。

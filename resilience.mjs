@@ -192,16 +192,19 @@ export async function clarifyError(res, retried) {
       // 非 JSON 错误文本：原文保留
     }
   }
-  if (!empty) return responseWith(res, { body: text, headers: withoutLength(res) })
+  if (!empty) return responseWith(res, { body: text, headers: withoutBodyHeaders(res) })
   const note = retried > 0 ? `（已重试 ${retried} 次）` : ""
   const body = JSON.stringify({
     error: { message: `商汤小浣熊上游错误 HTTP ${res.status}${note}`, type: "api_error" },
   })
-  return responseWith(res, { body, headers: withoutLength(res) })
+  return responseWith(res, { body, headers: withoutBodyHeaders(res) })
 }
 
-function withoutLength(res) {
+// 重建 body 时必须把这两个头一起删掉：res.text() 已经解压过，再发出去的
+// 是明文；留着 content-encoding: gzip 会让下游拿 gzip 去解明文（审计 BUG-B）。
+function withoutBodyHeaders(res) {
   const headers = new Headers(res.headers)
   headers.delete("content-length")
+  headers.delete("content-encoding")
   return headers
 }

@@ -29,7 +29,13 @@ $env:RACCOON_RETRY_BASE_MS           = "2000"  # 退避基数
 $env:RACCOON_RETRY_CAP_MS            = "15000" # 退避封顶
 $env:RACCOON_RETRY_AFTER_CAP_MS      = "60000" # 上游 Retry-After 采纳上限
 $env:RACCOON_CHAT_TIMEOUT_MS         = "0"     # 出网超时（0 = 不限时，流式安全）
+$env:RACCOON_STREAM_IDLE_MS          = "120000" # SSE 空闲看门狗：多久没有 data: 帧就中断（0 关闭）
 ```
+
+`RACCOON_CHAT_TIMEOUT_MS` 管的是**总时长**（默认不限，避免掐断长流式回答）；
+`RACCOON_STREAM_IDLE_MS` 管的是**首字节之后停摆**——上游挂死时 magpie 的
+`maxConcurrency`（默认 1）会被一个请求占满，整个账号卡住。看门狗只认真实的
+`data:` 帧，`: keepalive` 注释行不续期，所以上游靠发心跳绕不过去。
 
 全部参数调用时读取：插件开着的时候改环境变量，下一个请求立刻按新值走。
 ## 积分与计费（0.3.0 新增）
