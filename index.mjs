@@ -578,7 +578,17 @@ async function currentAuth(client, auth, force = false) {
 
 // ---- Models catalog ---------------------------------------------------------
 
-let catalogCache = { origin: "", models: null, at: 0 }
+// 挂 globalThis（陷阱 #90）：同进程多份模块共享目录缓存/预热状态，
+// 不各刷各的 catalog。inflight 去重 + 失败 30s 退避（skill §5）。
+const catalogState = (globalThis.__magpieRaccoonCatalog ??= {
+  cache: { origin: "", models: null, at: 0 },
+  warm: { origin: "", retryAt: 0, pending: null },
+  inflight: null,
+  inflightOrigin: "",
+  failAt: 0,
+  failOrigin: "",
+})
+let catalogCache = catalogState.cache
 
 function numOf(v) {
   const n = typeof v === "number" ? v : typeof v === "string" && v.trim() ? Number(v.trim()) : NaN
@@ -777,23 +787,46 @@ function parseCatalog(payload) {
   return out
 }
 
+const CATALOG_FAIL_MS = 30_000
 async function fetchLiveModels(token) {
   const base = llmBase()
   if (catalogCache.models && catalogCache.origin === base && Date.now() - catalogCache.at < CATALOG_TTL_MS) {
     return catalogCache.models
   }
-  const headers = { Accept: "application/json" }
-  if (token) headers.Authorization = "Bearer " + stripBearer(token)
-  const res = await fetch(`${base}/model_catalog`, {
-    headers,
-    signal: AbortSignal.timeout(10_000),
-  })
-  if (!res.ok) throw new Error(`HTTP ${res.status}`)
-  const payload = await res.json()
-  const models = parseCatalog(payload)
-  if (!models.length) throw new Error("empty catalog")
-  catalogCache = { origin: base, models, at: Date.now() }
-  return models
+  // 并发去重：GUI 刷新 + 网关预热同时到达时只发一次 catalog 请求
+  if (catalogState.inflight && catalogState.inflightOrigin === base) return catalogState.inflight
+  // 失败短退避：厂商挂掉时每次 models() 都打一个 10s 超时请求 = 捶死上游
+  if (catalogState.failOrigin === base && Date.now() < catalogState.failAt) {
+    throw new Error("catalog 失败退避中")
+  }
+  const task = (async () => {
+    const headers = { Accept: "application/json" }
+    if (token) headers.Authorization = "Bearer " + stripBearer(token)
+    const res = await fetch(`${base}/model_catalog`, {
+      headers,
+      signal: AbortSignal.timeout(10_000),
+    })
+    if (!res.ok) throw new Error(`HTTP ${res.status}`)
+    const payload = await res.json()
+    const models = parseCatalog(payload)
+    if (!models.length) throw new Error("empty catalog")
+    Object.assign(catalogCache, { origin: base, models, at: Date.now() })
+    return models
+  })()
+  catalogState.inflight = task
+  catalogState.inflightOrigin = base
+  try {
+    return await task
+  } catch (e) {
+    catalogState.failAt = Date.now() + CATALOG_FAIL_MS
+    catalogState.failOrigin = base
+    throw e
+  } finally {
+    if (catalogState.inflight === task) {
+      catalogState.inflight = null
+      catalogState.inflightOrigin = ""
+    }
+  }
 }
 
 // warmCatalog reads the catalog for a chat request that arrives before any model
@@ -802,12 +835,12 @@ async function fetchLiveModels(token) {
 // request up for fetchLiveModels' 10s.
 const WARM_WAIT_MS = 2_000
 const WARM_RETRY_MS = 60_000
-let catalogWarm = { origin: "", retryAt: 0, pending: null }
+const catalogWarm = catalogState.warm
 
 async function warmCatalog(token) {
   const base = llmBase()
   if (catalogCache.models && catalogCache.origin === base) return
-  if (catalogWarm.origin !== base) catalogWarm = { origin: base, retryAt: 0, pending: null }
+  if (catalogWarm.origin !== base) Object.assign(catalogWarm, { origin: base, retryAt: 0, pending: null })
   const w = catalogWarm
   if (!w.pending) {
     if (Date.now() < w.retryAt) return
@@ -1068,14 +1101,26 @@ async function apiGetJson(path, token, extraHeaders = {}, method = "GET") {
     err.signIn = "expired"
     throw err
   }
-  if (!res.ok) throw new Error(vendorErrorText(payload, `HTTP ${res.status}`))
-  if (typeof payload?.code === "number" && payload.code !== 0) {
-    const err = new Error(vendorErrorText(payload, `code=${payload.code}`))
-    if (payload.code === 200001 || payload.code === 200003) {
-      err.status = 401
-      err.signIn = "expired"
-    }
+  if (!res.ok) {
+    const err = new Error(vendorErrorText(payload, `HTTP ${res.status}`))
+    err.status = res.status
     throw err
+  }
+  // 业务码归一与 chat 路径同一套判据：字符串码（"200001"）也要认，
+  // 成功码 0/"0"/200/"200" 放行。原来只认 typeof number：字符串错误码
+  // 被当成功透传，数字 200 成功码反而被当错误抛。
+  const rawCode = payload?.code ?? payload?.error?.code
+  if (rawCode != null) {
+    const code = String(rawCode).trim()
+    if (/^-?\d+$/.test(code) && !ENVELOPE_SUCCESS_CODES.has(code)) {
+      const err = new Error(vendorErrorText(payload, `code=${code}`))
+      const num = Number(code)
+      if (num === 200001 || num === 200003) {
+        err.status = 401
+        err.signIn = "expired"
+      }
+      throw err
+    }
   }
   return payload?.data ?? payload
 }
@@ -2190,8 +2235,13 @@ export const RaccoonAuthPlugin = async ({ client, magpie } = {}) => {
         if (auth?.type !== "oauth" || !(auth.access || auth.source === "desktop")) {
           return { error: "not signed in", signIn: "kept" }
         }
+        // didRenew 提到 try 外：刷新成功后新 token 仍被 401 拒绝时，
+        // 问题在上游/代理而不是登录态，不能标 expired 踢用户重登
+        //（与 loader 的 signInState 同一规则，第三轮 P1）。
+        let didRenew = false
         try {
-          let { a, didRenew } = await currentAuth(client, auth)
+          let a
+          ;({ a, didRenew } = await currentAuth(client, auth))
           let result
           try {
             result = await cachedQueryUsage(a.access, usageAccount(a))
@@ -2217,7 +2267,7 @@ export const RaccoonAuthPlugin = async ({ client, magpie } = {}) => {
         } catch (e) {
           return {
             error: e?.message ?? String(e),
-            signIn: e?.signIn === "expired" ? "expired" : "kept",
+            signIn: e?.signIn === "expired" && !didRenew ? "expired" : "kept",
           }
         }
       },
@@ -2283,6 +2333,9 @@ export const _internal = {
   parseCatalog,
   toSuccessAuth,
   claimWaiting,
+  apiGetJson,
+  fetchLiveModels,
+  catalogState,
   normalizeRaccoonThinking,
   levelForEffort,
   applyThinkingLevel,

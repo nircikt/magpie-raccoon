@@ -13,21 +13,20 @@
 //   ③ 删掉整段砍半规则：A/B/A/B 是合法的两轮对话，不是可证重复
 // 快路径：请求体小于 minBytes（默认 1024 字节）直接返回 null，不解析。
 
-// 影响上游行为的字段全部纳入 key；用 ??null 归一化 undefined，避免
-// JSON.stringify({a:undefined}) 变成 "{}" 造成误等。
+// 全字段规范化 key（递归排序键）：只枚举 role/content/tool_calls 等 8 个
+// 字段时，两条相邻消息在这 8 项相同、但 audio/annotations/厂商扩展字段
+// 不同也会被误删——「无损」承诺 breaks。现在整条消息语义全等才折叠，
+// 键序不同不影响判等，未枚举字段一律参与比较。
+function canonical(value) {
+  if (value === undefined) return "null"
+  if (value === null || typeof value !== "object") return JSON.stringify(value) ?? "null"
+  if (Array.isArray(value)) return "[" + value.map(canonical).join(",") + "]"
+  return "{" + Object.keys(value).sort().map((k) => JSON.stringify(k) + ":" + canonical(value[k])).join(",") + "}"
+}
+
 function messageKey(message) {
   if (!message || typeof message !== "object") return JSON.stringify(String(message))
-  const { role, content, tool_calls, tool_call_id, name, function_call, refusal, partial } = message
-  return JSON.stringify([
-    role ?? null,
-    content ?? null,
-    tool_calls ?? null,
-    tool_call_id ?? null,
-    name ?? null,
-    function_call ?? null,
-    refusal ?? null,
-    partial ?? null,
-  ])
+  return canonical(message)
 }
 
 /** 纯函数：折叠可证明重复的消息。返回新数组或原数组（引用相等 = 没改动）。 */

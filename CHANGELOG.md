@@ -96,6 +96,18 @@ fork of `magpie-community/plugins` `packages/raccoon`（@magpie-community/openco
 
 测试：新增 `tests/audit-round4.test.mjs` 6 条（Z1–Z6），全套 **59/59** 通过。真机：catalog free 与厂商 billing_status 0 偏差；非流式 200 正常回答；流式 35 帧含 `[DONE]`、0 个误报 error 帧。
 
+## 0.3.5 — 第五轮全面自检修复（2026-12-11）
+
+按 `dsh-plugin-dev` §8 再审 0.3.4，修掉 5 处：
+
+1. **`apiGetJson` 字符串业务码漏网**：原来只认 `typeof code === "number"`——字符串错误码（`"200001"`）被当成功透传，数字成功码 `200` 反而被当错误抛。改为与 chat 路径同一套判据（`String(raw).trim()` + 数字正则 + 成功码集 0/"0"/200/"200"）；非 401 的 HTTP 错误也补 `err.status`。
+2. **usage 刷新后仍 401 误标 expired**：`didRenew` 原来声明在 try 内，外层 catch 看不到——刷新成功拿到新 token 仍被 401 拒绝时标 expired 踢用户重登，与 loader 的第三轮 P1 规则矛盾。提到 try 外，catch 里 `expired && !didRenew` 才标 expired。
+3. **catalog 无并发去重、无失败退避、状态模块级**：GUI 刷新 + 网关预热并发到达各发一次 catalog；厂商挂掉时每次 models() 都打一个 10s 超时请求。现在 inflight 去重（真机并发 2 路→上游 1 次）、失败 30s 退避（skill §5）、`catalogState` 挂 `globalThis.__magpieRaccoonCatalog` 跨模块共享。
+4. **slimChatBody 误删风险**：messageKey 只枚举 8 个字段，相邻消息在这 8 项相同但 `audio`/`annotations`/厂商扩展字段不同也会被折叠——「无损」承诺 breaks。改为整条消息递归排序键的规范化全字段判等：键序不同仍折叠，未枚举字段一律参与比较。
+5. **补 `scripts/check.mjs`（skill §8 B2 缺口）+ manifest 补齐**：35 项自检（manifest/图标/契约真值动态断言/生产源码无本机路径无真 JWT，模式片段拼接防扫描器自匹配）；package.json 补 `magpie.providers.raccoon`、`maxConcurrency: 1`、`engines.node >= 20`、`scripts.test/check`。
+
+测试：新增 `tests/audit-round5.test.mjs` 4 条（AA1–AA4），全套 **63/63** 通过；`node scripts/check.mjs` CHECK PASS 35/35。真机：catalog 并发去重上游 1 次、非流式 200 正常回答、流式 14 帧含 `[DONE]` 0 误报 error 帧、usage 缓存命中。
+
 ## 上游版本历史
 
 0.1.17 及更早见 [magpie-community/plugins](https://github.com/magpie-community/plugins) 与其 registry。
