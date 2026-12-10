@@ -130,6 +130,17 @@ fork of `magpie-community/plugins` `packages/raccoon`（@magpie-community/openco
 
 测试：新增 `tests/audit-round7.test.mjs` 5 条（AC1–AC5），全套 **73/73** 通过；`node scripts/check.mjs` CHECK PASS。
 
+## 0.3.8 — 第八轮全面自检修复（2026-12-11）
+
+按 `dsh-plugin-dev` §8 通读 0.3.7 剩余未审区块（头部常量/桌面头模板、parseCatalog 全文、warmCatalog、账单工具链、queryUsage 窗口构造、cachedQueryUsage、opencode2 事件订阅/warmed/setup 收尾），修掉 2 处（均在签到/账单链）：
+
+1. **`allBills` v1 升级页失败丢弃已到手数据**：v2 挂 → v1-income 挂 → v1-limit1000 成功但满页 → 试 limit5000 若抛错，异常直穿，**已拿到的 1000 条账单被一起丢掉**。现在升级页失败保留已成功的页（部分数据好过没有数据）；401 expired 仍直穿不吞。
+2. **`claimDesktopOnboardingGrant` 编造积分数**：`granted===true` 但 `popup.points` 缺失/非数时默认 **3000**——静态猜测当事实报给用户，违反 skill G3「checkin 只认流水不读静态规则」。现在没报点数就返 0（settled 不变），真实到账由 performCheckIn 的账单前后对照报出。
+
+复查无问题：normalizeEnvelope/restrictedAnswer 克隆消费与 429 合成、clientChatHeaders 桌面模板（BUG-G 防线）、parseCatalog 去重/billing_status 判 free/限免标注/thinking 声明、fetchLiveModels 并发去重+失败退避、warmCatalog 2s 等待+60s 重试、queryUsage 过期回算/top-up 余额持久化/日池窗口诚实百分比、cachedQueryUsage 无名账号 token 指纹键+expired 不缓存、incomeBillsV2 游标环 guard+去重、billKey/isCheckinGrantBill��opencode2 credential 事件订阅/warmed 60s unref/setup teardown。
+
+测试：新增 `tests/audit-round8.test.mjs` 4 条（AD1–AD4），全套 **77/77** 通过；`node scripts/check.mjs` CHECK PASS。
+
 ## 上游版本历史
 
 0.1.17 及更早见 [magpie-community/plugins](https://github.com/magpie-community/plugins) 与其 registry。

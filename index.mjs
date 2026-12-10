@@ -1137,7 +1137,9 @@ async function claimDesktopOnboardingGrant(token) {
     const d = await apiGetJson("/api/web/desktop/v1/login/points/grant", token, desktopHeaders(), "POST")
     if (d?.granted === true) {
       const pts = Number(d?.popup?.points)
-      return { points: Number.isFinite(pts) && pts > 0 ? Math.floor(pts) : 3000, settled: true }
+      // G3 只认流水：厂商没报点数就不编造（旧默认 3000 是静态猜测，实际
+      // 发放可能不是这个数）。真实到账由 performCheckIn 的账单前后对照报出。
+      return { points: Number.isFinite(pts) && pts > 0 ? Math.floor(pts) : 0, settled: true }
     }
     if (d?.granted === false) {
       return { points: 0, settled: true }
@@ -1195,8 +1197,18 @@ async function allBills(token) {
   }
   let bills = null
   for (const limit of [1000, 5000]) {
-    bills = await apiGetJson(`/api/web/points/v1/bills?paging.limit=${limit}&paging.offset=0`, token)
-    if (!Array.isArray(bills?.items) || bills.items.length < limit) break
+    let page
+    try {
+      page = await apiGetJson(`/api/web/points/v1/bills?paging.limit=${limit}&paging.offset=0`, token)
+    } catch (e) {
+      if (e?.signIn === "expired") throw e
+      // 加大页失败：保留已拿到的页。原来异常直穿，把 limit=1000 已成功的
+      // 1000 条账单一起丢掉——部分数据好过没有数据。
+      break
+    }
+    if (!Array.isArray(page?.items)) break
+    bills = page
+    if (page.items.length < limit) break
   }
   if (Array.isArray(bills?.items)) return bills
   throw first
@@ -2362,6 +2374,8 @@ export const _internal = {
   catalogState,
   phoneByToken,
   accountPhoneOf,
+  allBills,
+  claimDesktopOnboardingGrant,
   normalizeRaccoonThinking,
   levelForEffort,
   applyThinkingLevel,
