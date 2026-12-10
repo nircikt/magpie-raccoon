@@ -109,7 +109,10 @@ async function normalizeEnvelope(res) {
   if (!/^-?\d+$/.test(code) || ENVELOPE_SUCCESS_CODES.has(code)) return res
   res.body?.cancel().catch(() => {})
   const num = Number(code)
-  const status = num === 200001 || num === 200003 ? 401 : num === RESTRICTED_CODE ? 429 : num === 100004 ? 400 : 502
+  // 未知业务码 → 400 而不是 502：502 会被 classifyTransient 当瞬态错误
+  // 白重试 3 次（确定性业务失败重试不会变好，还多撞上游 3 次）。
+  // 与 marvis 3000100→400 同一先例（battle-tested M 章）。
+  const status = num === 200001 || num === 200003 ? 401 : num === RESTRICTED_CODE ? 429 : 400
   const message = vendorErrorText(payload, `code=${code}`)
   const headers = { "Content-Type": "application/json" }
   if (status === 401) headers["X-Magpie-Sign-In"] = "expired"
@@ -739,9 +742,13 @@ function parseCatalog(payload) {
       const baseRate = numOf(entry?.billing_multiplier)
       const effRate = numOf(entry?.billing_effective_multiplier)
       const rate = effRate ?? baseRate
-      const free = rate === 0
+      // free 只认厂商声明（skill §5：不是 rate===0）。catalog 实测带
+      // billing_status: normal / discount / limited_free（2026-12-11，11 模型
+      // 全有该字段）。有声明就用声明；老版本 catalog 没这字段才退回倍率判据。
+      const billingStatus = String(entry?.billing_status ?? "").trim().toLowerCase()
+      const free = billingStatus ? billingStatus === "limited_free" || billingStatus === "free" : rate === 0
       const rateWas = baseRate !== undefined && effRate !== undefined && effRate < baseRate ? baseRate : undefined
-      // 活动限免（有效倍率 0、原倍率 >0）在卡片名上标出来，用户一眼看到 0 成本模型
+      // 活动限免（厂商声明 limited_free、原倍率 >0）在卡片名上标出来
       const limitedFree = free && baseRate !== undefined && baseRate > 0
       const label = limitedFree ? `${baseName}（限免）` : baseName
       // The catalog already says whether a model thinks and at which levels;
@@ -986,9 +993,21 @@ function rewriteSseModel(res, requestedModel, signInHeader, wantsStream = false,
     if (!dataStr || dataStr === "[DONE]") return line
     try {
       const obj = JSON.parse(dataStr)
-      if (obj && typeof obj === "object" && "model" in obj && obj.model !== requestedModel) {
-        obj.model = requestedModel
-        return "data: " + JSON.stringify(obj)
+      if (obj && typeof obj === "object" && !Array.isArray(obj)) {
+        // SSE 里的业务拒绝帧（{code:非零, 无 choices}）：转成 error 帧让
+        // AI SDK 抛错，而不是当无 choices 的空 chunk 静默吞掉
+        //（minimax-code BUG #146 同款；厂商是否真发待实测，防御性处理）。
+        const raw = obj.code ?? obj.error?.code
+        const code = raw == null ? "" : String(raw).trim()
+        if (/^-?\d+$/.test(code) && !ENVELOPE_SUCCESS_CODES.has(code) && !obj.choices) {
+          return "data: " + JSON.stringify({
+            error: { message: vendorErrorText(obj, `code=${code}`), type: "api_error", code: Number(code) },
+          })
+        }
+        if ("model" in obj && obj.model !== requestedModel) {
+          obj.model = requestedModel
+          return "data: " + JSON.stringify(obj)
+        }
       }
     } catch {}
     return line
@@ -1385,18 +1404,25 @@ const usageCache = (globalThis.__magpieRaccoonUsage ??= new Map())
 const USAGE_OK_TTL_MS = 60_000
 const USAGE_ERR_TTL_MS = 5_000
 async function cachedQueryUsage(token, account) {
-  const hit = usageCache.get(account)
+  // 账号标识为空时退回 token 指纹：不然所有无名账号共用 "" 键，
+  // 互相串缓存（A 账号的额度显示在 B 账号卡片上）。
+  const key = account || "tok:" + String(token ?? "").slice(-24)
+  const hit = usageCache.get(key)
   if (hit && Date.now() - hit.at < (hit.ok ? USAGE_OK_TTL_MS : USAGE_ERR_TTL_MS)) {
     if (hit.ok) return hit.result
     throw hit.err
   }
   try {
     const result = await queryUsage(token, account)
-    usageCache.set(account, { ok: true, result, at: Date.now() })
+    usageCache.set(key, { ok: true, result, at: Date.now() })
+    if (usageCache.size > 64) usageCache.delete(usageCache.keys().next().value)
     return result
   } catch (err) {
     // expired 不缓存：刷新重试后要真读一遍，不能把过期错误钉住 5s
-    if (err?.signIn !== "expired") usageCache.set(account, { ok: false, err, at: Date.now() })
+    if (err?.signIn !== "expired") {
+      usageCache.set(key, { ok: false, err, at: Date.now() })
+      if (usageCache.size > 64) usageCache.delete(usageCache.keys().next().value)
+    }
     throw err
   }
 }
@@ -1439,7 +1465,9 @@ const CLAIM_OPENED = {
 }
 const CHECKIN_RECHECK_MS = 30 * 60_000
 
-const claimWaiting = new Map()
+// 挂 globalThis（陷阱 #90）：同进程多份模块共享领取状态与桌面首登去重。
+const claimState = (globalThis.__magpieRaccoonClaim ??= { waiting: new Map(), settled: new Set() })
+const claimWaiting = claimState.waiting
 const claimWaitFile = () => join(dirname(topBalanceFile()), "raccoon-daily-claim.json")
 
 function readClaimWaits() {
@@ -1488,7 +1516,7 @@ async function grantBillsToday(token, today) {
   return bills.items.filter((x) => isCheckinGrantBill(x, today))
 }
 
-const desktopOnboardingSettled = new Set()
+const desktopOnboardingSettled = claimState.settled
 
 async function performCheckIn(a, save) {
   const token = a.access
@@ -1643,7 +1671,6 @@ async function toSuccessAuth(access, refresh, extra = {}) {
   const expires = jwtExpiryMs(access)
   const phone = await accountPhoneOf(access)
   return {
-    type: "success",
     access,
     refresh: refresh || "",
     expires,
@@ -1656,6 +1683,9 @@ async function toSuccessAuth(access, refresh, extra = {}) {
     uid: uid || "",
     ...(name ? { name } : {}),
     ...extra,
+    // type 必须最后写（陷阱 #89）：extra 里若带 type:"oauth" 会覆盖 success，
+    // 宿主拿到 oauth 不认登录成功。
+    type: "success",
   }
 }
 
@@ -2251,6 +2281,8 @@ export const _internal = {
   extractUserId,
   extractDisplayName,
   parseCatalog,
+  toSuccessAuth,
+  claimWaiting,
   normalizeRaccoonThinking,
   levelForEffort,
   applyThinkingLevel,

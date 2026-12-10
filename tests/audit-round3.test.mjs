@@ -61,7 +61,7 @@ test("P：normalizeEnvelope 把 200+业务码归一成真实错误状态（原�
     [{ code: 200003, message: "token 失效" }, 401, "expired"],
     [{ code: 200109, message: "账号已临时限制" }, 429, undefined],
     [{ code: 100004, message: "param model unsupport" }, 400, undefined],
-    [{ code: 3000100, message: "别的业务错" }, 502, undefined],
+    [{ code: 3000100, message: "别的业务错" }, 400, undefined],
   ]
   for (const [payload, status, signIn] of cases) {
     const out = await _internal.normalizeEnvelope(jsonRes(payload))

@@ -83,6 +83,19 @@ fork of `magpie-community/plugins` `packages/raccoon`（@magpie-community/openco
 
 测试：新增 `tests/audit-round3.test.mjs` 12 条（P/Q/Q2/R/S/T/U/V/W/W2/X/Y），全套 **53/53** 通过。真机：非流式 200 `content:"好"`；流式 65 帧含 `[DONE]`、model 已改写；usage 缓存首轮 3 调用、��轮 0 调用。
 
+## 0.3.4 — 第四轮全面自检修复（2026-12-11）
+
+按 `dsh-plugin-dev` §8 再审 0.3.3，修掉 6 处：
+
+1. **未知业务码归一为 400 而不是 502**：0.3.3 的 `normalizeEnvelope` 把未知非零码映射成 502，会被 `classifyTransient` 当瞬态错误白重试 3 次——确定性业务失败重试不会变好，还多撞上游 3 次（200109 风控诱因）。与 marvis 3000100→400 同一先例。200001/200003→401、200109→429 不变。
+2. **`free` 只认厂商声明**（skill §5）：原来 `free = rate===0`。实测 catalog 带 `billing_status: normal/discount/limited_free`（11 模��全有），改为有声明用声明（limited_free/free → true，normal 即使倍率 0 也 false），无声明字段的老 catalog 才退回倍率判据。真机核对：2 个限免模型与厂商声明 0 偏差。
+3. **无名账号 usage 缓存串键**：`usageAccount()` 返回 "" 时所有无名账号共用一个缓存键，A 的额度显示在 B 卡片上。退回 token 尾 24 位指纹分键；缓存超 64 条淘汰最旧。
+4. **`toSuccessAuth` 的 `type:"success"` 移到最后写**（陷阱 #89）：原来先写 type 再展开 `...extra`，extra 带 `type:"oauth"` 会覆盖 success 导致宿主不认登录成功。
+5. **SSE 业务拒绝帧转 error 帧**：`data: {"code":非零, 无 choices}` 原来被当无 choices 的空 chunk 静默吞掉；现在转成 `data: {"error":{...}}` 让 AI SDK 抛错（minimax-code BUG #146 同款防御）。正常 chunk 与 model 改写不受影响。
+6. **`claimWaiting`/`desktopOnboardingSettled` 挂 `globalThis`**（陷阱 #90 一致性）：同进程多份模块共享领取状态与桌面首登去重。
+
+测试：新增 `tests/audit-round4.test.mjs` 6 条（Z1–Z6），全套 **59/59** 通过。真机：catalog free 与厂商 billing_status 0 偏差；非流式 200 正常回答；流式 35 帧含 `[DONE]`、0 个误报 error 帧。
+
 ## 上游版本历史
 
 0.1.17 及更早见 [magpie-community/plugins](https://github.com/magpie-community/plugins) 与其 registry。
