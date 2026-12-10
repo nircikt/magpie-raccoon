@@ -246,11 +246,16 @@ export function wrapFetch(next, base, options) {
     }
     for (const [k, v] of Object.entries(strings(o.headers))) headers.set(k, v)
     const send = typeof o.fetch === "function" ? o.fetch : next ?? fetch
+    // method/signal 两路都要合并（第六轮自检）：input 是 Request 且 init
+    // 带 body 时，原来 {...init} 丢掉 req.method → fetch 默认 GET 带 body
+    // 直接 TypeError；init 无 signal 时也丢掉 req.signal，中止传不下去。
+    const method = init.method ?? req?.method
+    const signal = init.signal ?? req?.signal
     if (req && init.body === undefined) {
-      const body = req.method === "GET" || req.method === "HEAD" ? undefined : await req.text()
-      return send(url, { method: req.method, headers, body, signal: init.signal ?? req.signal })
+      const body = method === "GET" || method === "HEAD" ? undefined : await req.text()
+      return send(url, { ...init, method, headers, body, signal })
     }
-    return send(url, { ...init, headers })
+    return send(url, { ...init, method, headers, signal })
   }
 }
 

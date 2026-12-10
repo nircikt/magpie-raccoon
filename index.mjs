@@ -25,6 +25,7 @@ import {
   backoffMs,
   retryMax,
   chatTimeoutMs,
+  nonStreamTimeoutMs,
   sleep,
   isAbortError,
   busyResponse,
@@ -2114,7 +2115,9 @@ export const RaccoonAuthPlugin = async ({ client, magpie } = {}) => {
                 const turn = turnOf(session, parsedBody)
                 if (turn) headers.set("X-RACCOON-Turn-ID", turn)
               }
-              const timeoutMs = chatTimeoutMs()
+              // 显式 chat 超时优先；否则非流式吃 600s 兜底（流式由
+              // idle+total 看门狗管，不加请求级计时器）。
+              const timeoutMs = chatTimeoutMs() || (!wantsStream ? nonStreamTimeoutMs() : 0)
               const signal = init?.signal ?? req?.signal
               const timed =
                 timeoutMs > 0 && !signal
@@ -2156,7 +2159,17 @@ export const RaccoonAuthPlugin = async ({ client, magpie } = {}) => {
               try {
                 res = await sendOnce(a, attempt)
               } catch (e) {
-                if (isAbortError(e) || init?.signal?.aborted || req?.signal?.aborted) throw e
+                // 用户/宿主取消：原样抛，宿主认得自己的 abort
+                if (init?.signal?.aborted || req?.signal?.aborted) throw e
+                // 插件侧超时（chat 超时 / 非流式兜底）：上游可能已在生成并
+                // 计费，不重发（524 同规则）；合成可读 504，别让宿主收裸异常。
+                if (isAbortError(e)) {
+                  res = busyResponse(
+                    504,
+                    "商汤小浣熊上游未在时限内返回，已中断本次请求（RACCOON_NONSTREAM_TIMEOUT_MS / RACCOON_CHAT_TIMEOUT_MS 可调）",
+                  )
+                  break
+                }
                 // 网��层错误（连接重置/DNS 等）：瞬态，退避重试
                 if (attempt < maxRetries) {
                   attempt += 1
@@ -2371,4 +2384,5 @@ export const _internal = {
   backoffMs,
   retryMax,
   chatTimeoutMs,
+  nonStreamTimeoutMs,
 }

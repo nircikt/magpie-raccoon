@@ -149,6 +149,11 @@ export function backoffMs(attempt) {
 export const retryMax = () => Math.max(0, Math.trunc(envNum("RACCOON_RETRY_MAX", 3)))
 // 默认 0 = 不给 chat 请求加超时（流式长回答不能被计时器掐断）；需要时用环境变量开。
 export const chatTimeoutMs = () => Math.max(0, envNum("RACCOON_CHAT_TIMEOUT_MS", 0))
+// 非流式兜底（第六轮自检）：流式有 idle+total 双看门狗，非流式原来默认
+// 无任何插件侧超时——上游挂死时一个请求就把 maxConcurrency=1 的 slot 占住，
+// 宿主若吞掉 AbortSignal（skill C3/C5）则永远不释放。默认 600s 与流式总
+// 上限对齐，0 关掉；显式 RACCOON_CHAT_TIMEOUT_MS 优先。
+export const nonStreamTimeoutMs = () => Math.max(0, envNum("RACCOON_NONSTREAM_TIMEOUT_MS", 600_000))
 
 // ---- 响应工具 ---------------------------------------------------------------
 

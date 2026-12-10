@@ -108,6 +108,17 @@ fork of `magpie-community/plugins` `packages/raccoon`（@magpie-community/openco
 
 测试：新增 `tests/audit-round5.test.mjs` 4 条（AA1–AA4），全套 **63/63** 通过；`node scripts/check.mjs` CHECK PASS 35/35。真机：catalog 并发去重上游 1 次、非流式 200 正常回答、流式 14 帧含 `[DONE]` 0 误报 error 帧、usage 缓存命中。
 
+## 0.3.6 — 第六轮全面自检修复（2026-12-11）
+
+按 `dsh-plugin-dev` §8 再审 0.3.5（resilience 全文 / SSE 改写器 / 模型字段矩阵 / opencode2 适配层 / 刷新链路 / 积分持久化 / B6·B7 日志），修掉 2 处：
+
+1. **非流式请求无插件侧超时兜底**：流式有 idle+total 双看门狗，非流式默认 `RACCOON_CHAT_TIMEOUT_MS=0` 即无任何超时——上游吞请求时一个挂死请求把 `maxConcurrency=1` 的并发槽永久占住（宿主吞 AbortSignal 时永不释放，skill C3/C5）。新增 `RACCOON_NONSTREAM_TIMEOUT_MS` 默认 600s（0 关，显式 chat 超时优先）。配套修 catch 链：原来 `isAbortError` 与用户取消混在一起裸 throw——插件侧超时现在合成可读 504、**不重发**（上游可能已在生成计费，524 同规则）；用户/宿主取消仍原样抛 abort。流式不吃此计时器（看门狗负责）。
+2. **opencode2 `wrapFetch` 丢 method/signal**：input 是 Request 且 init 带 body 时 `{...init}` 丢掉 `req.method` → fetch 默认 GET 带 body 直接 TypeError；init 无 signal 时也丢 `req.signal`，中止传不下去。两路分支统一合并 `init.method ?? req.method`、`init.signal ?? req.signal`。
+
+复查无问题：pacing 尾巴链错误不断链、breaker 半开语义（fails 不清零/探测成功才清）、retryAfterMsOf 秒数+HTTP-date+60s 封顶、524 永不重试、SSE CRLF 跨界/flush/kill 取消上游、config/runtime 字段矩阵（tool_call vs toolcall 拼写、capabilities 五布尔、api.id、limit）、thinking 映射与 effort 字段不出网、currentAuth 防双花、topBalance 原子写、availablePoints 过期重抛。B6/B7 实测：usage.jsonl raccoon 2748/3072 为 200，近 3 小时 0 错误（314 条历史错误均在 0.3.x 之前）；今日 routing 6 次 0 again/0 fail。
+
+测试：新增 `tests/audit-round6.test.mjs` 5 条（AB1–AB5），全套 **68/68** 通过；`node scripts/check.mjs` CHECK PASS。README 补 `RACCOON_NONSTREAM_TIMEOUT_MS` 文档。
+
 ## 上游版本历史
 
 0.1.17 及更早见 [magpie-community/plugins](https://github.com/magpie-community/plugins) 与其 registry。
