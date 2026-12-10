@@ -279,8 +279,10 @@ function maskPhone(raw) {
 
 // One read per token, re-read after PHONE_TTL_MS; stale entries are dropped
 // when the map passes PHONE_CAP, so it does not grow for the life of the host.
+// 挂 globalThis（陷阱 #90）：网关与 GUI 两份模块共享号码缓存，不各打一次
+// user_info。
 const PHONE_CAP = 2048
-const phoneByToken = new Map()
+const phoneByToken = (globalThis.__magpieRaccoonPhone ??= new Map())
 const PHONE_TTL_MS = 6 * 60 * 60 * 1000
 
 /**
@@ -2019,7 +2021,16 @@ export const RaccoonAuthPlugin = async ({ client, magpie } = {}) => {
       async refresh(auth) {
         if (auth?.type !== "oauth" || !auth.access || auth.source === "desktop") return undefined
         if (!auth.refresh) return undefined
-        const { a, didRenew } = await currentAuth(client, auth, true)
+        // 续期失败 ≠ 账号坏（skill A5/A6）：只有终局 expired 才抛给宿主；
+        // 429/5xx/网络抖动保留旧 token 返 undefined，宿主下次 lead 再试。
+        // 原来裸抛瞬态错误，宿主可能据此停续期甚至误判账号状态。
+        let a, didRenew
+        try {
+          ;({ a, didRenew } = await currentAuth(client, auth, true))
+        } catch (e) {
+          if (e?.signIn === "expired") throw e
+          return undefined
+        }
         if (!didRenew) return undefined
         // An account stored by an older version was named by `Raccoon-pu-…`;
         // its renewal is where the phone can still be read and put on the card.
@@ -2349,6 +2360,8 @@ export const _internal = {
   apiGetJson,
   fetchLiveModels,
   catalogState,
+  phoneByToken,
+  accountPhoneOf,
   normalizeRaccoonThinking,
   levelForEffort,
   applyThinkingLevel,

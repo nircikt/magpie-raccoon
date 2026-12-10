@@ -119,6 +119,17 @@ fork of `magpie-community/plugins` `packages/raccoon`（@magpie-community/openco
 
 测试：新增 `tests/audit-round6.test.mjs` 5 条（AB1–AB5），全套 **68/68** 通过；`node scripts/check.mjs` CHECK PASS。README 补 `RACCOON_NONSTREAM_TIMEOUT_MS` 文档。
 
+## 0.3.7 — 第七轮全面自检修复（2026-12-11）
+
+按 `dsh-plugin-dev` §8 再审 0.3.6（opencode2 模型映射/凭据转换、action/checkin/claim 全链、FALLBACK 静态表对真目录、refresh 钩子、phone 缓存），修掉 2 处：
+
+1. **`auth.refresh` 钩子瞬态失败裸抛**：`callRefreshApi` 对 429/400/5xx/网络错误抛不带 signIn 的普通 Error，refresh 钩子原样传给宿主——skill A5/A6 明确「续期失败 ≠ 账号坏：只有终局码才 expired；5xx/抖动保留旧 token 返 kept（或什么都不返）」。现在 catch 分流：`signIn==="expired"` 才抛（宿主要知道重登），其余返 `undefined` 保留旧 token，宿主下次 lead 再试。
+2. **`phoneByToken` 模块级**（陷阱 #90 残留）：网关与 GUI 两份模块���打一次 `user_info`。挂 `globalThis.__magpieRaccoonPhone` 共享，真机两路复用一次请求。
+
+复查无问题：checkin 结果形状符合契约（`{outcome,credit?,message?,until?}`，无 signIn 字段是对的）、performCheckIn 账单快照对照/人工领取不假报/首登奖励去重、claim 状态文件原子写、action 只开网页不代过验证码、config 钩子用户覆盖优先、provider.models 失败 fellBack、chat.headers 跳过合成会话、FALLBACK_MODELS 与真目录 **11/11 零差异**（id/context/output/images/reasoning/rate/free 全字段比对）、opencode2 internalOf/modelOf 字段矩阵（toolcall 拼写、五模态、limit 兜底）、credentialOf/authOfValue 凭据往返。
+
+测试：新增 `tests/audit-round7.test.mjs` 5 条（AC1–AC5），全套 **73/73** 通过；`node scripts/check.mjs` CHECK PASS。
+
 ## 上游版本历史
 
 0.1.17 及更早见 [magpie-community/plugins](https://github.com/magpie-community/plugins) 与其 registry。
