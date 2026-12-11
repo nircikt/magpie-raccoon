@@ -274,8 +274,10 @@ function maskPhone(raw) {
   let digits = String(raw ?? "").replace(/\D/g, "")
   if (digits.startsWith("0086") && digits.length - 4 >= 7) digits = digits.slice(4)
   else if (digits.startsWith("86") && digits.length - 2 >= 7) digits = digits.slice(2)
-  // a phone is 11 digits; a shorter run is not a number to mask
-  if (digits.length < 11) return ""
+  // a phone is 11 digits; anything else (shorter OR longer) is not a CN
+  // mobile to mask. 第十九轮：旧判据 `< 11` 放行 12+ 位畸形串，把不是号码
+  // 的东西 mask 上卡片；契约是恰好 11 位。
+  if (digits.length !== 11) return ""
   return `${digits.slice(0, 3)}****${digits.slice(-4)}`
 }
 
@@ -1950,8 +1952,14 @@ function parseCallbackInput(raw, expectedState) {
   const code = (u.searchParams.get("code") || "").trim()
   const state = (u.searchParams.get("state") || "").trim()
   if (!code) throw new Error("回调链接中缺少授权码 code")
-  if (expectedState && state && state !== expectedState) {
-    throw new Error("回调链接 state 不匹配，请使用本次打开页面产生的回调链接")
+  // 第十九轮：expectedState 存在时 state 必须精确匹配，缺 state 也要拒。
+  // 旧判据 `expectedState && state && state !== expectedState` 在回调不带
+  // state 时整条短路放行——一条 foreign/陈旧 `?code=…`（无 state）就被接受
+  // 并换取凭证，state 绑定本次登录的意义落空（浏览器 loopback 那条路早已
+  // 严格要求 state，手动粘贴这条对齐它）。
+  if (expectedState) {
+    if (!state) throw new Error("回调链接缺少 state，请使用本次打开页面产生的完整回调链接")
+    if (state !== expectedState) throw new Error("回调链接 state 不匹配，请使用本次打开页面产生的回调链接")
   }
   return { code }
 }
@@ -2631,6 +2639,7 @@ export const _internal = {
   desktopAuthCandidates,
   sameAccount,
   stripBearer,
+  maskPhone,
   decodeJwtClaims,
   jwtExpiryMs,
   hexIdToDecimal,

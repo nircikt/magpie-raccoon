@@ -449,3 +449,31 @@ usage 窗口构造、checkin/action 接线、桌面登录态读取、**手机号
 - 旧代码对照（`git archive HEAD` 0.4.8 到临时目录跑同一份测试）：**0 过 2 红**。
 - 复现（修前）：8 条全新鲜条目到 cap 后淘汰函数不存在（无导出）；待领缓存
   置 "" 后磁盘写今日 → `claimWaitsToday` 仍 false。
+
+## 0.4.10 — 手动回调缺 state 不再放行、号码 mask 收紧到恰好 11 位
+
+第十九轮全面自检。这一轮扫的是 **resilience 全量复核**（pacing/breaker/clarifyError/
+retryAfter/backoff，无罪）、账单分页（v2 cursor + v1 退路，无罪）、信封归一/限流文案、
+登录链路（browserSignIn loopback / manualSignIn / desktopSignIn / currentAuth）、
+**手动回调解析**与**号码 mask**。
+
+### 修（2 处）
+
+1. **手动回调缺 state 被放行**（`parseCallbackInput`，安全）
+   旧判据 `expectedState && state && state !== expectedState`：回调不带 state
+   时整条短路放行——一条 foreign/陈旧 `?code=…`（无 state）就被接受并换取凭证，
+   state 绑定本次登录的意义落空。浏览器 loopback 那条路早已严格要求 state
+   （`getAll("state").length !== 1 || !== state` → 400），手动粘贴这条对齐它：
+   expectedState 存在时，缺 state 拒（「缺少 state」）、不匹配拒（「state 不匹配」）、
+   精确匹配才放行；无 expectedState 的调用方行为不变。
+2. **号码 mask 长度契约放宽**（`maskPhone`）
+   注释说「a phone is 11 digits」，判据却是 `< 11`——12+ 位畸形串也放行，把不是
+   号码的东西 mask 上卡片。收紧为 `!== 11`：恰好 11 位才 mask，86/0086 前缀剥离后
+   仍需 11 位；短串/长串/空一律 ""。`maskPhone` 补进 _internal 导出以便离线测。
+
+### 实测
+
+- 单测：143 → **145**（新增 AR19-1…AR19-2），全绿；`scripts/check.mjs` CHECK PASS。
+- 旧代码对照（`git archive HEAD` 0.4.9 到临时目录跑同一份测试）：**0 过 2 红**。
+- 复现（修前）：`parseCallbackInput("office-raccoon://auth/callback?code=ATTACKER", S)`
+  返回 {code:"ATTACKER"}（放行）；`maskPhone(12位串)` 返回 mask 而非 ""。
