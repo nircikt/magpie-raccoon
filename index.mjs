@@ -297,6 +297,18 @@ const PHONE_TTL_MS = 6 * 60 * 60 * 1000
  * answer without a number leaves the JWT's name on the card, and never costs a
  * sign-in.
  */
+// 第十八轮：上限需要真正被执行。旧实现只扫过期项，全新鲜时从 cap 一路长到
+// 2×cap 才整体 clear——上限形同虚设，且全清把新鲜条目一起丢掉，下一波请求
+// 全部重打 user_info。现在过期清扫后仍超限时，按写入时间从最旧淘汰到 cap 以下。
+function evictPhoneCache(map, cap = PHONE_CAP, ttlMs = PHONE_TTL_MS, now = Date.now()) {
+  if (map.size < cap) return
+  for (const [k, v] of map) if (now - v.at >= ttlMs) map.delete(k)
+  if (map.size >= cap) {
+    const oldest = [...map.entries()].sort((a, b) => a[1].at - b[1].at)
+    for (const [k] of oldest.slice(0, map.size - cap + 1)) map.delete(k)
+  }
+}
+
 async function accountPhoneOf(access) {
   const token = stripBearer(access)
   if (!token) return ""
@@ -311,10 +323,7 @@ async function accountPhoneOf(access) {
     const payload = await res.json().catch(() => null)
     const phone = maskPhone(payload?.data?.phone)
     if (phone) {
-      if (phoneByToken.size >= PHONE_CAP) {
-        for (const [k, v] of phoneByToken) if (Date.now() - v.at >= PHONE_TTL_MS) phoneByToken.delete(k)
-        if (phoneByToken.size >= PHONE_CAP * 2) phoneByToken.clear()
-      }
+      evictPhoneCache(phoneByToken)
       phoneByToken.set(token, { at: Date.now(), phone })
     }
     return phone
@@ -1743,11 +1752,13 @@ function readClaimWaits() {
 
 function claimWaitsToday(account) {
   if (!account) return false
-  if (!claimWaiting.has(account)) {
-    const day = readClaimWaits()[account]
-    claimWaiting.set(account, typeof day === "string" ? day : "")
-  }
-  return claimWaiting.get(account) === beijingTodayKey()
+  // 第十八轮：磁盘始终权威。旧实现只在首次 miss 时读盘，之后永不刷新：
+  // 另一宿主进程写入/清除今日待领时，本进程卡片按钮永远不出现/不消失。
+  // usage 有 60s 缓存，这里至多每账号每分钟读一次小文件，代价可忽略。
+  const disk = readClaimWaits()[account]
+  const day = typeof disk === "string" ? disk : ""
+  claimWaiting.set(account, day)
+  return day === beijingTodayKey()
 }
 
 function setClaimWait(account, day) {
@@ -2632,6 +2643,7 @@ export const _internal = {
   fetchLiveModels,
   catalogState,
   phoneByToken,
+  evictPhoneCache,
   accountPhoneOf,
   allBills,
   claimDesktopOnboardingGrant,
