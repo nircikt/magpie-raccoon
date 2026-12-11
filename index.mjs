@@ -1515,9 +1515,18 @@ function isCheckinGrantBill(item, today) {
 // 并过阿里云验证码。fork 原来无视 setting_info 的 daily_point_claim，直接
 // 报「今日已签到」——是假签到（审计 BUG-I）。插件不代过验证码，只提示 +
 // 在用量卡片上给一个打开网页版的按钮，让用户自己领。
-const DAILY_CLAIM_HINT =
-  "今日每日积分待领取：请在今天 24:00 前到小浣熊客户端或网页版（https://xiaohuanxiong.com/work/home）「资源用量 › 积分明细」点「每日积分领取」，完成滑块安全验证后到账"
+// 第十二轮实测（2026-12-11，真号）：每日领取在服务端就是强验证的——
+//   prepare → 200 {claim_token, points:300}
+//   claim 只带 claim_token / captcha_param:"" → 400 100000
+//   claim 带 captcha_param:"dummy"            → 400 1000201 captcha_invalid「验证失败，请重新验证」
+// 桌面端没有另一条免验证的领取接口（/desktop/v1/points/{daily-claim,checkin,setting_info} 全 404）。
+// 所以自动领取在技术上做不到——插件能做的只有：算出待领分数、说清去哪一步、把页面打开。
 const CLAIM_PAGE = "https://xiaohuanxiong.com/work/home"
+function claimHint(points = 0) {
+  const amount = points > 0 ? `今日 ${points} 分` : "今日"
+  return `${amount}每日积分还没领：厂商服务端强制校验滑块，没有真实验证令牌的领取请求会被直接拒绝（1000201），插件不能代过。请今天 24:00 前打开 ${CLAIM_PAGE} →「资源用量 › 积分明细」点「每日积分领取」，拖一次滑块即到账。`
+}
+const DAILY_CLAIM_HINT = claimHint(0)
 const CLAIM_ACTION = {
   id: "daily-claim",
   label: "Claim daily credits",
@@ -1574,10 +1583,16 @@ function setClaimWait(account, day) {
   } catch {}
 }
 
-function dailyClaimOf(info) {
+function dailyClaimInfo(info) {
   const c = info?.daily_point_claim
-  if (!c || typeof c !== "object" || c.enabled !== true) return ""
-  return c.status === "claimable" || c.status === "claimed" ? c.status : ""
+  if (!c || typeof c !== "object" || c.enabled !== true) return { status: "", points: 0 }
+  const status = c.status === "claimable" || c.status === "claimed" ? c.status : ""
+  const points = Math.floor(Number(c.points) || 0)
+  return { status, points: points > 0 ? points : 0 }
+}
+
+function dailyClaimOf(info) {
+  return dailyClaimInfo(info).status
 }
 
 async function grantBillsToday(token, today) {
@@ -1601,17 +1616,22 @@ async function performCheckIn(a, save) {
   // setting_info 的 daily_point_claim 决定今日积分要不要人工领取
   // （2026-12-09 起厂商改为手动 + 验证码）。插件不代过验证码。
   let claim = ""
+  let claimPoints = 0
   try {
-    claim = dailyClaimOf(
+    const cinfo = dailyClaimInfo(
       await apiGetJson("/api/web/office/v3/setting_info", token, {
         ...desktopHeaders(),
         "X-Raccoon-Language": "zh",
       }),
     )
+    claim = cinfo.status
+    claimPoints = cinfo.points
   } catch (e) {
     if (e?.signIn === "expired") throw e
   }
   setClaimWait(usageAccount(a), claim === "claimable" ? today : "")
+  // 说清「今天几分待领」，别只给一句「需要验证码」
+  const hint = claimHint(claimPoints)
 
   let onboardingPts = 0
   const accountKey = a?.uid || a?.accountId || a?.access
@@ -1631,9 +1651,9 @@ async function performCheckIn(a, save) {
   } catch (e) {
     if (e?.status === 401) throw e
     if (onboardingPts > 0) {
-      return { outcome: "claimed", credit: onboardingPts, message: `桌面端首次登录奖励 +${onboardingPts}` + (claim === "claimable" ? `；${DAILY_CLAIM_HINT}` : "") }
+      return { outcome: "claimed", credit: onboardingPts, message: `桌面端首次登录奖励 +${onboardingPts}` + (claim === "claimable" ? `；${hint}` : "") }
     }
-    if (claim === "claimable") return { outcome: "captcha", message: DAILY_CLAIM_HINT }
+    if (claim === "claimable") return { outcome: "captcha", message: hint }
     if (claim === "claimed") return { outcome: "done", message: "今日每日积分已领取" }
     return { outcome: "failed", message: `读不到积分账单，无法确认今日是否已签到：${e?.message ?? String(e)}` }
   }
@@ -1660,11 +1680,11 @@ async function performCheckIn(a, save) {
     return {
       outcome: "claimed",
       credit: newlyGranted,
-      message: `${names.join(" + ") || "今日积分"} +${newlyGranted}` + (claim === "claimable" ? `；${DAILY_CLAIM_HINT}` : ""),
+      message: `${names.join(" + ") || "今日积分"} +${newlyGranted}` + (claim === "claimable" ? `；${hint}` : ""),
     }
   }
   // 修复 BUG-I：厂商说要人工领取，就报「待领取 + 去哪领」，绝不假报「今日已签到」
-  if (claim === "claimable") return { outcome: "captcha", message: DAILY_CLAIM_HINT }
+  if (claim === "claimable") return { outcome: "captcha", message: hint }
   if (claim === "claimed") return { outcome: "done", message: "今日每日积分已领取" }
   if (after.some((item) => String(item?.biz_type ?? "") === "daily_grant")) {
     return { outcome: "done", message: "今日已签到" }
@@ -2416,6 +2436,8 @@ export const _internal = {
   cachedQueryUsage,
   usageCache,
   dailyClaimOf,
+  dailyClaimInfo,
+  claimHint,
   claimWaitsToday,
   setClaimWait,
   incomeBillsV2,

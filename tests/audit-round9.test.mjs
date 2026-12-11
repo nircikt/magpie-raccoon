@@ -65,7 +65,9 @@ test("AE1：新形态 claimable → 报待领取+滑块验证提示+官网 /work
   cleanEnv()
   const out = await checkinWith(stubFetch({ claimObj: claim("claimable"), bills: [] }))
   assert.equal(out.outcome, "captcha")
-  assert.match(out.message, /滑块安全验证/)
+  // 第十二轮把文案改成给出今日分数与真实原因（服务端强制 1000201），
+  // 这里只约束「必须提到滑块 + 官网 + 时限」，不锁死整句。
+  assert.match(out.message, /滑块/)
   assert.match(out.message, /xiaohuanxiong\.com\/work\/home/)
   assert.match(out.message, /24:00/)
 })

@@ -194,6 +194,36 @@ fork of `magpie-community/plugins` `packages/raccoon`（@magpie-community/openco
 
 测试：新增 `tests/audit-round11.test.mjs` 5 条（AG1–AG5），全套 **90/90** 通过，`node scripts/check.mjs` CHECK PASS。指向 0.3.10 装机副本时 AG1/AG2/AG5 红（复现），指向修复后 5/5；AG3/AG4 在旧版即通过，证明本次没有过度纠正。
 
+## 0.3.12 — 第十二轮全面自检：自检门假绿 + 领取提示说空话（2026-12-11）
+
+第十二轮全量自检（纯函数敌意输入探测 / SSE 改写与看门狗 / 目录与 thinking 映射 / 账单与信封归一 / 领取状态机 / 自检脚本本身）。查出 2 处，全部修复：
+
+1. **`scripts/check.mjs` 会假绿（本轮最严重）** —— 它扫「本机路径 / 真 token」的清单是手抄的 `PROD` 数组。新加一个生产模块、甚至已经登记进 `package.json.files`（会随 npm 包发布），只要没同步抄进 `PROD`，泄漏就能带着 `CHECK PASS` 发出去。**实测**：把一个含 Windows 盘符绝对路径 + JWT 形状字符串的 `src/rc-leak-probe.mjs` 登记进 `files`，0.3.11 的 check.mjs 输出 `CHECK PASS`、退出码 0。现在清单由 `files` 推导，并补两条真正能挡发布事故的断言：`files` 条目必须真实存在、`files` 必须覆盖全部相对 `import`（0.3.2 就为漏发 `src/body-slim.mjs` 补过一次）。函数改为可导入（`scanTargets`/`leaksOf`/`relativeImports`），由测试直接断言，不再靠「跑一遍看输出」。
+
+2. **每日领取提示说空话** —— 卡片只报「需要验证码」，不告诉用户今天有几分、为什么插件做不到。0.3.12 用厂商 `setting_info` 里的 `daily_point_claim.points` 报出待领分数，并把原因写清：服务端强制校验滑块，没有真实验证令牌的领取请求一律 `400 1000201`。
+
+**本轮对每日领取的实测结论（真号，2026-12-11）**：
+
+| 请求 | 结果 |
+|---|---|
+| `POST /points/v2/daily-claim/prepare` | 200，`points:300`、`business_date:2026-12-11` |
+| claim 只带 `claim_token` / `captcha_param:""` | 400 `100000 COMMON_REQUEST_BODY_INVALID` |
+| claim 带 `captcha_param:"dummy"` | 400 `1000201 POINTS_DAILY_CLAIM_CAPTCHA_INVALID`「验证失败，请重新验证」 |
+| 桌面端 `/desktop/v1/points/{daily-claim,checkin,setting_info}` | 全 404（没有免验证的第二条路） |
+| `setting_info.daily_point_claim`（同一时刻） | `{enabled:true, status:"claimed", points:300}` → 当天已领完 |
+
+即：**自动领取在技术上不可能**（滑块令牌只能由人在页面上产生），插件保持「只探测 + 给按钮 + 说清一步到位」的设计。当天已领时 `checkin` 报 `done`，卡片不再挂待领提示。
+
+实测对照：
+
+| 项 | 0.3.11 | 0.3.12 |
+|---|---|---|
+| 泄漏探针登记进 `files` 后跑 check | `CHECK PASS` / exit 0 | `CHECK FAIL (1)` / exit 1，点名「本机路径 + 真 JWT」 |
+| claimable 提示 | 「今日每日积分待领取：…完成滑块安全验证后到账」 | 「今日 300 分每日积分还没领：厂商服务端强制校验滑块…（1000201）…拖一次滑块即到账」 |
+| `_internal.claimHint` / `dailyClaimInfo` | 不存在 | 存在 |
+
+测试：新增 `tests/audit-round12.test.mjs` 6 条（AH1–AH6），全套 **96/96** 通过，`node scripts/check.mjs` CHECK PASS。AE1 的文案断言从锁死整句改为约束「必须提滑块 + 官网 + 时限」。
+
 ## 上游版本历史
 
 0.1.17 及更早见 [magpie-community/plugins](https://github.com/magpie-community/plugins) 与其 registry。
