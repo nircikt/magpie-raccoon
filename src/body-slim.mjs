@@ -50,6 +50,10 @@ export function dedupeMessages(messages) {
     if (isSystem) {
       if (seenSystem.has(key)) {
         changed = true // ② 重复 system
+        // 第十七轮：相邻判据必须按「原始序列」走。被跳过的 system 也占一个
+        // 位置，prevKey 要跟着前进——否则 [sys,user,sys,user] 里两个 user
+        // 被误判成相邻重复，合法的第二轮被砍掉（整段砍半换个形状回来）。
+        prevKey = key
         continue
       }
       seenSystem.add(key)

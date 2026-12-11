@@ -72,7 +72,7 @@ fork of `magpie-community/plugins` `packages/raccoon`（@magpie-community/openco
 按 `dsh-plugin-dev` §8 再审 0.3.2，修掉 4 类缺陷 + 1 个错误分类口子：
 
 1. **200 + JSON 业务信封归一**（skill A1/F3）：厂商 auth/points API 的约定是 HTTP 200 + `code!==0` 即失败（200001/200003 登录过期、200109 账号限制），chat 路径原来完全不解析——错误信封被当 200 成功透传：`provider test` 假 ✓、AI SDK 空回复、过期账号永远不被标记；0.3.2 的 stream 折帧还会把错误信封折成 `data:` 帧静默吞掉。新增 `normalizeEnvelope()`：200001/200003→401+expired、200109→429（交给 `restrictedAnswer` 带 Retry-After 10800）、100004→400、其它非零码→502；成功码 0/"0"/200/"200" 与无 code 的 OpenAI 形状一律不动。401 刷新重试后的第二次响应同样归一。
-2. **刷新 single-flight 与节流状态挂 `globalThis`**（陷阱 #90）：magpie 的「网关对话」与「GUI 模型测试」各加载一份插件��块，模块级 Map 让两份各自发起刷新（同一 refresh_token 并发双花，厂商若轮换一次性 token 直接掉线）、各排各的节流队（burst 直撞上游，200109 触发条件）。`renewing`/`renewed`/`paceTails`/`paceLastOut`/`riskBuckets` 全部改挂 `globalThis.__magpieRaccoon*`，同进程多份模块共享。
+2. **刷新 single-flight 与节流状态挂 `globalThis`**（陷阱 #90）：magpie 的「网关对话」与「GUI 模型测试」各加载一份插件块，模块级 Map 让两份各自发起刷新（同一 refresh_token 并发双花，厂商若轮换一次性 token 直接掉线）、各排各的节流队（burst 直撞上游，200109 触发条件）。`renewing`/`renewed`/`paceTails`/`paceLastOut`/`riskBuckets` 全部改挂 `globalThis.__magpieRaccoon*`，同进程多份模块共享。
 3. **刷新走宿主跨进程锁**：宿主提供 `client.auth.lock` 时，`callRefreshApi` 在锁内执行（结果从闭包拿，不依赖 lock 返回值形状），防多个 plugin host 进程同时花同一个 refresh_token。
 4. **usage 缓存**（skill §4：成功 60s、失败 5s）：GUI 轮询 + 多 host 进程原来每次卡片刷新打 3+ 个厂商 API；现在按账号缓存，expired 错误不缓存（刷新重试后要真读）。实测：第一次 3 个 API 调用，60s 内第二次 0 个。
 5. **刷新 200 信封无 token 的错误分类**：原来一律标 `expired`；现在只有精确失效码 200001/200003 才标，其它业务码（限流/风控）保留凭据让宿主重试——与 0.3.2 的 4xx 分类同一原则。
@@ -81,14 +81,14 @@ fork of `magpie-community/plugins` `packages/raccoon`（@magpie-community/openco
 
 附带：重试链丢弃的响应 body 显式 `cancel()`（401 重发前、瞬态重试 continue 前），重试风暴下不再挂着连接。
 
-测试：新增 `tests/audit-round3.test.mjs` 12 条（P/Q/Q2/R/S/T/U/V/W/W2/X/Y），全套 **53/53** 通过。真机：非流式 200 `content:"好"`；流式 65 帧含 `[DONE]`、model 已改写；usage 缓存首轮 3 调用、��轮 0 调用。
+测试：新增 `tests/audit-round3.test.mjs` 12 条（P/Q/Q2/R/S/T/U/V/W/W2/X/Y），全套 **53/53** 通过。真机：非流式 200 `content:"好"`；流式 65 帧含 `[DONE]`、model 已改写；usage 缓存首轮 3 调用、轮 0 调用。
 
 ## 0.3.4 — 第四轮全面自检修复（2026-12-11）
 
 按 `dsh-plugin-dev` §8 再审 0.3.3，修掉 6 处：
 
 1. **未知业务码归一为 400 而不是 502**：0.3.3 的 `normalizeEnvelope` 把未知非零码映射成 502，会被 `classifyTransient` 当瞬态错误白重试 3 次——确定性业务失败重试不会变好，还多撞上游 3 次（200109 风控诱因）。与 marvis 3000100→400 同一先例。200001/200003→401、200109→429 不变。
-2. **`free` 只认厂商声明**（skill §5）：原来 `free = rate===0`。实测 catalog 带 `billing_status: normal/discount/limited_free`（11 模��全有），改为有声明用声明（limited_free/free → true，normal 即使倍率 0 也 false），无声明字段的老 catalog 才退回倍率判据。真机核对：2 个限免模型与厂商声明 0 偏差。
+2. **`free` 只认厂商声明**（skill §5）：原来 `free = rate===0`。实测 catalog 带 `billing_status: normal/discount/limited_free`（11 模全有），改为有声明用声明（limited_free/free → true，normal 即使倍率 0 也 false），无声明字段的老 catalog 才退回倍率判据。真机核对：2 个限免模型与厂商声明 0 偏差。
 3. **无名账号 usage 缓存串键**：`usageAccount()` 返回 "" 时所有无名账号共用一个缓存键，A 的额度显示在 B 卡片上。退回 token 尾 24 位指纹分键；缓存超 64 条淘汰最旧。
 4. **`toSuccessAuth` 的 `type:"success"` 移到最后写**（陷阱 #89）：原来先写 type 再展开 `...extra`，extra 带 `type:"oauth"` 会覆盖 success 导致宿主不认登录成功。
 5. **SSE 业务拒绝帧转 error 帧**：`data: {"code":非零, 无 choices}` 原来被当无 choices 的空 chunk 静默吞掉；现在转成 `data: {"error":{...}}` 让 AI SDK 抛错（minimax-code BUG #146 同款防御）。正常 chunk 与 model 改写不受影响。
@@ -124,7 +124,7 @@ fork of `magpie-community/plugins` `packages/raccoon`（@magpie-community/openco
 按 `dsh-plugin-dev` §8 再审 0.3.6（opencode2 模型映射/凭据转换、action/checkin/claim 全链、FALLBACK 静态表对真目录、refresh 钩子、phone 缓存），修掉 2 处：
 
 1. **`auth.refresh` 钩子瞬态失败裸抛**：`callRefreshApi` 对 429/400/5xx/网络错误抛不带 signIn 的普通 Error，refresh 钩子原样传给宿主——skill A5/A6 明确「续期失败 ≠ 账号坏：只有终局码才 expired；5xx/抖动保留旧 token 返 kept（或什么都不返）」。现在 catch 分流：`signIn==="expired"` 才抛（宿主要知道重登），其余返 `undefined` 保留旧 token，宿主下次 lead 再试。
-2. **`phoneByToken` 模块级**（陷阱 #90 残留）：网关与 GUI 两份模块���打一次 `user_info`。挂 `globalThis.__magpieRaccoonPhone` 共享，真机两路复用一次请求。
+2. **`phoneByToken` 模块级**（陷阱 #90 残留）：网关与 GUI 两份模块打一次 `user_info`。挂 `globalThis.__magpieRaccoonPhone` 共享，真机两路复用一次请求。
 
 复查无问题：checkin 结果形状符合契约（`{outcome,credit?,message?,until?}`，无 signIn 字段是对的）、performCheckIn 账单快照对照/人工领取不假报/首登奖励去重、claim 状态文件原子写、action 只开网页不代过验证码、config 钩子用户覆盖优先、provider.models 失败 fellBack、chat.headers 跳过合成会话、FALLBACK_MODELS 与真目录 **11/11 零差异**（id/context/output/images/reasoning/rate/free 全字段比对）、opencode2 internalOf/modelOf 字段矩阵（toolcall 拼写、五模态、limit 兜底）、credentialOf/authOfValue 凭据往返。
 
@@ -137,7 +137,7 @@ fork of `magpie-community/plugins` `packages/raccoon`（@magpie-community/openco
 1. **`allBills` v1 升级页失败丢弃已到手数据**：v2 挂 → v1-income 挂 → v1-limit1000 成功但满页 → 试 limit5000 若抛错，异常直穿，**已拿到的 1000 条账单被一起丢掉**。现在升级页失败保留已成功的页（部分数据好过没有数据）；401 expired 仍直穿不吞。
 2. **`claimDesktopOnboardingGrant` 编造积分数**：`granted===true` 但 `popup.points` 缺失/非数时默认 **3000**——静态猜测当事实报给用户，违反 skill G3「checkin 只认流水不读静态规则」。现在没报点数就返 0（settled 不变），真实到账由 performCheckIn 的账单前后对照报出。
 
-复查无问题：normalizeEnvelope/restrictedAnswer 克隆消费与 429 合成、clientChatHeaders 桌面模板（BUG-G 防线）、parseCatalog 去重/billing_status 判 free/限免标注/thinking 声明、fetchLiveModels 并发去重+失败退避、warmCatalog 2s 等待+60s 重试、queryUsage 过期回算/top-up 余额持久化/日池窗口诚实百分比、cachedQueryUsage 无名账号 token 指纹键+expired 不缓存、incomeBillsV2 游标环 guard+去重、billKey/isCheckinGrantBill��opencode2 credential 事件订阅/warmed 60s unref/setup teardown。
+复查无问题：normalizeEnvelope/restrictedAnswer 克隆消费与 429 合成、clientChatHeaders 桌面模板（BUG-G 防线）、parseCatalog 去重/billing_status 判 free/限免标注/thinking 声明、fetchLiveModels 并发去重+失败退避、warmCatalog 2s 等待+60s 重试、queryUsage 过期回算/top-up 余额持久化/日池窗口诚实百分比、cachedQueryUsage 无名账号 token 指纹键+expired 不缓存、incomeBillsV2 游标环 guard+去重、billKey/isCheckinGrantBillopencode2 credential 事件订阅/warmed 60s unref/setup teardown。
 
 测试：新增 `tests/audit-round8.test.mjs` 4 条（AD1–AD4），全套 **77/77** 通过；`node scripts/check.mjs` CHECK PASS。
 
@@ -396,3 +396,30 @@ fork of `magpie-community/plugins` `packages/raccoon`（@magpie-community/openco
   prepare 200 `code=0`(number)/`biz="OK"`/claim_token 有/points 300；
   daily-claim(dummy) 400 `code=1000201`(number)；setting_info `daily.status="claimed"`
   （今日 300 已于 15:20:56+08:00 到账，预检短路 ~0.2s，不重复提交）。
+
+## 0.4.8 — 瘦身不砍合法轮次、账单读不到不假报「已领取」
+
+第十七轮全面自检。这一轮扫的是**请求体瘦身核心**（`src/body-slim.mjs` 的相邻判据）、
+SSE 改写/信封归一（复核无罪）、**签到账单失败路径**（`performCheckIn`）。
+
+### 修（2 处）
+
+1. **重复 system 被跳过时不许砍掉隔开的 user 轮**（`dedupeMessages`）
+   规则②跳过重复 system 时 `prevKey` 不前进，仍指向上一条**已保留**消息：
+   `[sys,user,sys,user]`（合法两轮）里第二个 user 被误判成与第一个「相邻重复」，
+   整轮被砍——BUG-A 删掉的「整段砍半」换个形状回来了。实测复现：4 条 → 2 条。
+   现在相邻判据按**原始序列**走：被跳过的 system 也占位，`prevKey` 随之前进。
+   修后 `[sys,user,sys,user]` → `[sys,user,user]`（3 条，两轮都在）；
+   真相邻重复（`[sys,user,user]`、`[user,user]`）仍折叠，行为不回退。
+2. **账单读不到时不凭 setting_info 断言「已领取」**（`billsReadFailedOutcome`）
+   `performCheckIn` 的账单读取失败路径里，`claim==="claimed"` 原来直接报
+   `{outcome:"done", message:"今日每日积分已领取"}`——与 #209 修掉的「先信状态后看
+   账单」同源：没有入账证据就不断言。提成纯函数 `billsReadFailedOutcome()`：
+   claimed 但账单读不到 → `inactive` + 「厂商标记今日已领取，但积分账单暂时读不到，
+   无法确认 daily_grant 是否入账」+ 30min 重查时间；claimable/首登奖励/其他分支不变。
+
+### 实测
+
+- 单测：138 → **141**（新增 AR17-1…AR17-3），全绿；`scripts/check.mjs` CHECK PASS。
+- 旧代码对照（`git archive HEAD` 0.4.7 到临时目录跑同一份测试）：**0 过 3 红**。
+- 复现数据（修前）：`dedupeMessages([sys,user,sys,user])` → `system:S | user:X`（folded，丢一轮）。

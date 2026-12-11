@@ -464,7 +464,7 @@ async function renewToken(a, save, client) {
   if (!r) {
     r = (async () => {
       // 跨进程串行：宿主提供 auth.lock 时，同一个 provider 的刷新排队执行，
-      // 防止多个 plugin host 进程同时花同一个 refresh_token（双花）��
+      // 防止多个 plugin host 进程同时花同一个 refresh_token（双花）
       // 结果从闭包拿，不依赖 lock 的返回值形状。
       let next
       const run = async () => {
@@ -1687,6 +1687,24 @@ function claimedOutcome(hasDailyBill, autoNote) {
   }
 }
 
+// 账单读不到时的签到结论收敛成纯函数（能离线测）。第十七轮：claim==="claimed"
+// 原来只凭 setting_info 就报「今日每日积分已领取」——与 #209 修掉的「先信状态
+// 后看账单」同源：账单读不到就没有入账证据，不断言「已领取」，给重查时间。
+function billsReadFailedOutcome(claim, onboardingPts, hint, errText) {
+  if (onboardingPts > 0) {
+    return { outcome: "claimed", credit: onboardingPts, message: `桌面端首次登录奖励 +${onboardingPts}` + (claim === "claimable" ? `；${hint}` : "") }
+  }
+  if (claim === "claimable") return { outcome: "captcha", message: hint }
+  if (claim === "claimed") {
+    return {
+      outcome: "inactive",
+      message: "厂商标记今日已领取，但积分账单暂时读不到，无法确认 daily_grant 是否入账（稍后再看）",
+      until: new Date(Date.now() + CHECKIN_RECHECK_MS).toISOString(),
+    }
+  }
+  return { outcome: "failed", message: `读不到积分账单，无法确认今日是否已签到：${errText}` }
+}
+
 function claimHint(points = 0) {
   const amount = points > 0 ? `今日 ${points} 分` : "今日"
   return `${amount}每日积分还没领：厂商服务端强制校验滑块，没有真实验证令牌的领取请求会被直接拒绝（1000201）。自动领取没成（多半是本机没有 Chrome/Edge，或被风控拦了），请今天 24:00 前打开 ${CLAIM_PAGE} →「资源用量 › 积分明细」点「每日积分领取」，拖一次滑块即到账。`
@@ -1840,12 +1858,7 @@ async function performCheckIn(a, save) {
     after = await grantBillsToday(token, today)
   } catch (e) {
     if (e?.status === 401) throw e
-    if (onboardingPts > 0) {
-      return { outcome: "claimed", credit: onboardingPts, message: `桌面端首次登录奖励 +${onboardingPts}` + (claim === "claimable" ? `；${hint}` : "") }
-    }
-    if (claim === "claimable") return { outcome: "captcha", message: hint }
-    if (claim === "claimed") return { outcome: "done", message: "今日每日积分已领取" }
-    return { outcome: "failed", message: `读不到积分账单，无法确认今日是否已签到：${e?.message ?? String(e)}` }
+    return billsReadFailedOutcome(claim, onboardingPts, hint, e?.message ?? String(e))
   }
 
   let newlyGranted = 0
@@ -2427,7 +2440,7 @@ export const RaccoonAuthPlugin = async ({ client, magpie } = {}) => {
                   )
                   break
                 }
-                // 网��层错误（连接重置/DNS 等）：瞬态，退避重试
+                // 网层错误（连接重置/DNS 等）：瞬态，退避重试
                 if (attempt < maxRetries) {
                   attempt += 1
                   await sleep(backoffMs(attempt))
@@ -2646,6 +2659,7 @@ export const _internal = {
   lastJsonObject,
   autoClaimNote,
   claimedOutcome,
+  billsReadFailedOutcome,
   claimHint,
   claimWaitsToday,
   setClaimWait,
