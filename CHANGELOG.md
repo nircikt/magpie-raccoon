@@ -227,3 +227,18 @@ fork of `magpie-community/plugins` `packages/raccoon`（@magpie-community/openco
 ## 上游版本历史
 
 0.1.17 及更早见 [magpie-community/plugins](https://github.com/magpie-community/plugins) 与其 registry。
+
+## 0.4.0 — 每日积分自动领取（阿里云滑块已解）
+
+- **新增 `scripts/claim-captcha.mjs`**：零依赖（只用 Node 内置 `WebSocket` + `child_process`）的
+  全自动领取脚本——自己起一个屏幕外的有头 Chromium，在真实 origin 上加载阿里云验证码 SDK，
+  按真人轨迹通过「拖到最右边」滑块，拿 `captchaVerifyParam`，再带 `claim_token` 提交领取。
+- **签到流程接入自动领取**：`performCheckIn` 发现 `daily_point_claim.status === "claimable"` 时调
+  `autoClaimDaily()`（超时 240s；领到就改报「已领取」，领不到才降级人工提示）。`RACCOON_AUTO_CLAIM=0` 可关。
+- **修正过去的错误结论**：0.3.12 及更早写着「插件不能代过滑块」。实测推翻：服务端接受 CDP 合成轨迹
+  拿到的令牌（真令牌 → `1000204` 已领取；`dummy` → `1000201` 验证失败）。详见 `docs/claim-captcha.md`。
+- **自检门收紧**：`leaksOf` 的盘符路径规则改为只认「用户目录」形状——程序安装路径（Program Files）
+  是代码常量，原来会被误判成本机泄漏，让带浏览器探测的脚本过不了 `npm run check`。
+- **新增 10 条离线回归** `tests/claim-captcha.test.mjs`：轨迹形状（单调 / 静止帧 / 加速段快于犹豫段 / 甩鞭）、
+  领取返回码语义（`1000204` 算成功、`1000201` 算失败、没 `claim_token` 不提交、`--dry` 不提交）、
+  发布清单与泄漏门。

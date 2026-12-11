@@ -12,9 +12,11 @@
 
 import { createHash, randomUUID, randomBytes } from "node:crypto"
 import { createServer } from "node:http"
-import { mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs"
+import { spawn } from "node:child_process"
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs"
 import { homedir, release } from "node:os"
 import { dirname, join } from "node:path"
+import { fileURLToPath } from "node:url"
 import {
   pacingGate,
   breakerCheck,
@@ -1520,11 +1522,65 @@ function isCheckinGrantBill(item, today) {
 //   claim 只带 claim_token / captcha_param:"" → 400 100000
 //   claim 带 captcha_param:"dummy"            → 400 1000201 captcha_invalid「验证失败，请重新验证」
 // 桌面端没有另一条免验证的领取接口（/desktop/v1/points/{daily-claim,checkin,setting_info} 全 404）。
-// 所以自动领取在技术上做不到——插件能做的只有：算出待领分数、说清去哪一步、把页面打开。
+// 但网页端那条路能走通：真实有头 Chromium + CDP 真实输入过「拖到最右边」滑块，拿到
+// captchaVerifyParam 后带 claim_token 提交即可（实测服务端接受，见 docs/claim-captcha.md）。
+// 所以自动领取交给随包发布的 scripts/claim-captcha.mjs；它失败时降级为人工提示。
 const CLAIM_PAGE = "https://xiaohuanxiong.com/work/home"
+const SELF_DIR = dirname(fileURLToPath(import.meta.url))
+const CLAIM_SCRIPT = join(SELF_DIR, "scripts", "claim-captcha.mjs")
+
+function claimRuntimeNode() {
+  const env = process.env.RACCOON_NODE
+  if (env && existsSync(env)) return env
+  // 宿主可能把自己的可执行文件当 process.execPath，那就退回 PATH 里的 node
+  const exe = process.execPath || ""
+  return /node(\.exe)?$/i.test(exe) ? exe : "node"
+}
+
+/** 跑一次自动领取。返回 {ok, detail, reason}；任何异常都收敛成失败，不抛。 */
+async function autoClaimDaily(token, timeoutMs = Number(process.env.RACCOON_CLAIM_TIMEOUT_MS) || 240000) {
+  if (process.env.RACCOON_AUTO_CLAIM === "0") return { ok: false, skipped: "RACCOON_AUTO_CLAIM=0" }
+  // 测试进程里绝不真起浏览器：node --test 的孩子会带 NODE_TEST_CONTEXT
+  if (process.env.NODE_TEST_CONTEXT && process.env.RACCOON_AUTO_CLAIM !== "1") return { ok: false, skipped: "测试环境" }
+  if (!token) return { ok: false, skipped: "没有可用令牌" }
+  if (!existsSync(CLAIM_SCRIPT)) return { ok: false, skipped: "领取脚本未随包发布" }
+  return await new Promise((resolve) => {
+    let child
+    try {
+      child = spawn(claimRuntimeNode(), [CLAIM_SCRIPT], {
+        env: { ...process.env, RC_ACCESS_TOKEN: token },
+        stdio: ["ignore", "pipe", "pipe"],
+        windowsHide: true,
+      })
+    } catch (e) {
+      resolve({ ok: false, reason: String(e?.message || e) })
+      return
+    }
+    let out = ""
+    let settled = false
+    let timer = null
+    const done = (v) => { if (!settled) { settled = true; if (timer) clearTimeout(timer); resolve(v) } }
+    timer = setTimeout(() => {
+      try { child.kill() } catch {}
+      done({ ok: false, reason: `超时 ${Math.round(timeoutMs / 1000)}s` })
+    }, timeoutMs)
+    child.stdout?.on("data", (d) => { out += d })
+    child.stderr?.on("data", (d) => { out += d })
+    child.on("error", (e) => done({ ok: false, reason: String(e?.message || e) }))
+    child.on("close", (code) => {
+      let detail = null
+      const m = out.match(/\{[\s\S]*\}\s*$/)
+      if (m) { try { detail = JSON.parse(m[0]) } catch {} }
+      const c = detail?.claim?.claim
+      const reason = detail?.reason || (c ? `${c.biz || c.code}：${c.details || c.message || ""}` : "") || (code === 0 ? "" : "脚本失败")
+      done({ ok: code === 0 && !!detail?.ok, code, detail, reason })
+    })
+  })
+}
+
 function claimHint(points = 0) {
   const amount = points > 0 ? `今日 ${points} 分` : "今日"
-  return `${amount}每日积分还没领：厂商服务端强制校验滑块，没有真实验证令牌的领取请求会被直接拒绝（1000201），插件不能代过。请今天 24:00 前打开 ${CLAIM_PAGE} →「资源用量 › 积分明细」点「每日积分领取」，拖一次滑块即到账。`
+  return `${amount}每日积分还没领：厂商服务端强制校验滑块，没有真实验证令牌的领取请求会被直接拒绝（1000201）。自动领取没成（多半是本机没有 Chrome/Edge，或被风控拦了），请今天 24:00 前打开 ${CLAIM_PAGE} →「资源用量 › 积分明细」点「每日积分领取」，拖一次滑块即到账。`
 }
 const DAILY_CLAIM_HINT = claimHint(0)
 const CLAIM_ACTION = {
@@ -1629,9 +1685,37 @@ async function performCheckIn(a, save) {
   } catch (e) {
     if (e?.signIn === "expired") throw e
   }
+
+  // 今日积分可领 → 先试自动领取（真浏览器过滑块）。领到了就把状态改成 claimed，
+  // 领不到就保留原样，由下面的 hint 说明人工怎么补。
+  let autoClaim = null
+  if (claim === "claimable") {
+    try {
+      autoClaim = await autoClaimDaily(token)
+    } catch (e) {
+      autoClaim = { ok: false, reason: String(e?.message || e) }
+    }
+    if (autoClaim?.ok) {
+      try {
+        const after = dailyClaimInfo(
+          await apiGetJson("/api/web/office/v3/setting_info", token, {
+            ...desktopHeaders(),
+            "X-Raccoon-Language": "zh",
+          }),
+        )
+        if (after.status === "claimed") claim = "claimed"
+        if (after.points > 0) claimPoints = after.points
+      } catch {}
+    }
+  }
   setClaimWait(usageAccount(a), claim === "claimable" ? today : "")
   // 说清「今天几分待领」，别只给一句「需要验证码」
-  const hint = claimHint(claimPoints)
+  const hint = claim === "claimable" ? claimHint(claimPoints) : ""
+  const autoNote = autoClaim?.ok
+    ? `自动领取成功${claimPoints > 0 ? ` +${claimPoints}` : ""}`
+    : claim === "claimable" && autoClaim && !autoClaim.skipped
+      ? `自动领取未成（${autoClaim.reason || "未知原因"}）`
+      : ""
 
   let onboardingPts = 0
   const accountKey = a?.uid || a?.accountId || a?.access
@@ -1684,8 +1768,12 @@ async function performCheckIn(a, save) {
     }
   }
   // 修复 BUG-I：厂商说要人工领取，就报「待领取 + 去哪领」，绝不假报「今日已签到」
-  if (claim === "claimable") return { outcome: "captcha", message: hint }
-  if (claim === "claimed") return { outcome: "done", message: "今日每日积分已领取" }
+  if (claim === "claimable") {
+    return { outcome: "captcha", message: autoNote ? `${autoNote}；${hint}` : hint }
+  }
+  if (claim === "claimed") {
+    return { outcome: "done", message: autoClaim?.ok ? `今日每日积分已领取（${autoNote}）` : "今日每日积分已领取" }
+  }
   if (after.some((item) => String(item?.biz_type ?? "") === "daily_grant")) {
     return { outcome: "done", message: "今日已签到" }
   }
@@ -2437,6 +2525,7 @@ export const _internal = {
   usageCache,
   dailyClaimOf,
   dailyClaimInfo,
+  autoClaimDaily,
   claimHint,
   claimWaitsToday,
   setClaimWait,

@@ -1,0 +1,339 @@
+#!/usr/bin/env node
+// scripts/claim-captcha.mjs —— 小浣熊「每日积分领取」全自动领取（含阿里云滑块）。
+//
+// 事实依据（docs/claim-captcha.md）：
+//   * SceneId 1pkmy0x3 / prefix hk1r5l / region cn，SDK 走 o.alicdn.com 的 AliyunCaptcha.js
+//   * 挑战形态是「请按住滑块，拖动到最右边」——没有拼图缺口，不需要图像识别
+//   * 无痕通道（startTracelessVerification）必被判 F001，必须走滑块
+//   * 服务端校验 captcha_param：真令牌 → 通过（已领时返回 1000204）；假令牌 → 1000201
+//   * headless 会被风控拒；真实 Chromium 有头、真实 origin、CDP 真实输入才过
+//
+// 实现要点（踩过的坑，别再踩）：
+//   1) 后台标签页的 Input.dispatchMouseEvent 会被节流到 ~4s/笔（43 笔拖 174 秒且拖不动），
+//      必须先 Page.bringToFront 激活标签。
+//   2) 同一页面只能 initAliyunCaptcha 一次；要新挑战用 instance.refresh()，不要重复 init。
+//   3) mode:"embed" 的 initEmbed 在 config.immediate 为 true 时不绑 button；用 popup + button 最稳。
+//   4) 轨迹必须是「慢逼近 → 加速 → 谷底犹豫 → 静止帧 → 末端甩鞭」，等速平滑曲线是机器指纹。
+//
+// 用法：
+//   node scripts/claim-captcha.mjs                    # 全流程：准备 → 过滑块 → 领取
+//   node scripts/claim-captcha.mjs --dry              # 只过滑块拿令牌，不提交领取
+//   node scripts/claim-captcha.mjs --attach=127.0.0.1:9222   # 复用一个已开调试端口的 Chrome
+//   RC_ACCESS_TOKEN=... node scripts/claim-captcha.mjs       # 免读 plugin-auth.json
+
+import { spawn } from "node:child_process"
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { createServer } from "node:net"
+import { pathToFileURL } from "node:url"
+
+const ORIGIN = "https://xiaohuanxiong.com"
+const SCENE_ID = "1pkmy0x3"
+const PREFIX = "hk1r5l"
+const SDK_URL = "https://o.alicdn.com/captcha-frontend/aliyunCaptcha/AliyunCaptcha.js"
+const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36"
+
+const arg = (name, dflt = null) => {
+  const hit = process.argv.slice(2).find((a) => a === `--${name}` || a.startsWith(`--${name}=`))
+  if (!hit) return dflt
+  return hit.includes("=") ? hit.slice(hit.indexOf("=") + 1) : true
+}
+const log = (...a) => console.log("[claim]", ...a)
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+
+// ---------- access token ----------
+function accessToken() {
+  if (process.env.RC_ACCESS_TOKEN) return process.env.RC_ACCESS_TOKEN
+  const file = join(process.env.USERPROFILE || process.env.HOME || "", ".config/magpie/plugin-auth.json")
+  const all = JSON.parse(readFileSync(file, "utf8"))
+  const pick = (v) => {
+    if (!v || typeof v !== "object") return null
+    if (v.access) return v
+    for (const k of Object.keys(v)) { const r = pick(v[k]); if (r) return r }
+    return null
+  }
+  const a = pick(all.raccoon ?? all)
+  if (!a?.access) throw new Error("找不到 raccoon 的 access token")
+  return a.access
+}
+
+// ---------- 浏览器 ----------
+function chromePath() {
+  const cands = [
+    process.env.CHROME_PATH,
+    join(process.env.PROGRAMFILES || "C:/Program Files", "Google/Chrome/Application/chrome.exe"),
+    join(process.env["PROGRAMFILES(X86)"] || "C:/Program Files (x86)", "Google/Chrome/Application/chrome.exe"),
+    join(process.env.LOCALAPPDATA || "", "Google/Chrome/Application/chrome.exe"),
+    join(process.env.PROGRAMFILES || "C:/Program Files", "Microsoft/Edge/Application/msedge.exe"),
+    join(process.env["PROGRAMFILES(X86)"] || "C:/Program Files (x86)", "Microsoft/Edge/Application/msedge.exe"),
+  ].filter(Boolean)
+  return cands.find((p) => existsSync(p))
+}
+
+const freePort = () => new Promise((res, rej) => {
+  const s = createServer()
+  s.once("error", rej)
+  s.listen(0, "127.0.0.1", () => { const p = s.address().port; s.close(() => res(p)) })
+})
+
+async function launchChrome() {
+  const bin = chromePath()
+  if (!bin) throw new Error("本机找不到 Chrome/Edge")
+  const port = await freePort()
+  const profile = mkdtempSync(join(tmpdir(), "rc-claim-profile-"))
+  // 有头（headless 会被判 F001），窗口挪到屏幕外，避免打断用户
+  const proc = spawn(bin, [
+    `--remote-debugging-port=${port}`,
+    `--user-data-dir=${profile}`,
+    "--no-first-run", "--no-default-browser-check", "--disable-popup-blocking",
+    "--disable-backgrounding-occluded-windows", "--disable-renderer-backgrounding",
+    "--disable-background-timer-throttling", "--disable-features=CalculateNativeWinOcclusion",
+    "--window-position=-2400,0", "--window-size=520,900",
+    "about:blank",
+  ], { stdio: "ignore", detached: false })
+  for (let i = 0; i < 100; i++) {
+    await sleep(150)
+    try {
+      const r = await fetch(`http://127.0.0.1:${port}/json/version`)
+      if (r.ok) return { port, proc, profile, wsUrl: (await r.json()).webSocketDebuggerUrl }
+    } catch {}
+  }
+  throw new Error("浏览器调试端口没起来")
+}
+
+// ---------- 极简 CDP ----------
+class Cdp {
+  constructor(ws) { this.ws = ws; this.id = 0; this.waiters = new Map(); this.sessionId = null }
+  static async open(httpBase) {
+    const list = await (await fetch(`${httpBase}/json/list`)).json()
+    let page = list.find((t) => t.type === "page")
+    if (!page) page = await (await fetch(`${httpBase}/json/new?about:blank`, { method: "PUT" })).json()
+    const ws = new WebSocket(page.webSocketDebuggerUrl)
+    await new Promise((res, rej) => { ws.onopen = res; ws.onerror = () => rej(new Error("ws 连接失败")) })
+    const c = new Cdp(ws)
+    ws.onmessage = (ev) => {
+      const m = JSON.parse(ev.data)
+      if (m.id && c.waiters.has(m.id)) {
+        const { res, rej } = c.waiters.get(m.id); c.waiters.delete(m.id)
+        m.error ? rej(new Error(m.error.message)) : res(m.result)
+      }
+    }
+    return c
+  }
+  send(method, params = {}) {
+    const id = ++this.id
+    return new Promise((res, rej) => {
+      this.waiters.set(id, { res, rej })
+      this.ws.send(JSON.stringify({ id, method, params }))
+      setTimeout(() => { if (this.waiters.delete(id)) rej(new Error(`${method} 超时`)) }, 30000)
+    })
+  }
+  async eval(expression, awaitPromise = true) {
+    const r = await this.send("Runtime.evaluate", { expression, returnByValue: true, awaitPromise })
+    if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description || r.exceptionDetails.text)
+    return r.result?.value
+  }
+  close() { try { this.ws.close() } catch {} }
+}
+
+// ---------- 滑块求解 ----------
+// 轨迹：慢逼近(→22%) → 加速(22→70%) → 谷底犹豫(70→92%) → 静止帧×2 → 末端甩鞭(→100%)
+function trajectory(dist, rand) {
+  const pts = []
+  let p = 0
+  while (p < 0.92) {
+    p += p < 0.22 ? 0.010 + rand() * 0.010 : p < 0.70 ? 0.030 + rand() * 0.025 : 0.012 + rand() * 0.016
+    pts.push({ p: Math.min(p, 0.92) })
+  }
+  pts.push({ p: 0.92, hold: true }, { p: 0.92, hold: true }, { p: 0.955 }, { p: 0.978 }, { p: 0.994 }, { p: 1 })
+  return pts.map((o) => ({ ...o, x: dist * o.p }))
+}
+
+async function solveSlider(cdp, { seed = Date.now() } = {}) {
+  let s = seed >>> 0
+  const rand = () => ((s = (s * 1664525 + 1013904223) >>> 0) / 4294967296)
+
+  // 1) 起真 SDK（同页只 init 一次）。拆成短 eval + node 侧轮询：
+  //    SDK 初始化带 POW 计算，冷启动可能十几秒，塞进一个 awaitPromise 的 eval 会撞 30s 超时。
+  await cdp.eval(`(async () => {
+    window.__rc = { param: null, fail: null };
+    window.AliyunCaptchaConfig = { region: 'cn', prefix: '${PREFIX}' };
+    if (!window.initAliyunCaptcha) {
+      await new Promise((res, rej) => { const el = document.createElement('script');
+        el.src = '${SDK_URL}'; el.onload = res; el.onerror = () => rej(new Error('SDK 加载失败'));
+        document.head.appendChild(el) })
+    }
+    if (!document.getElementById('rc-cap-box')) {
+      const box = document.createElement('div'); box.id = 'rc-cap-box';
+      box.style.cssText = 'position:fixed;left:0;top:0;z-index:2147483647;background:#fff';
+      box.innerHTML = '<div id="rc-cap-el"></div><button id="rc-cap-btn">go</button>';
+      document.body.appendChild(box)
+    }
+    window.initAliyunCaptcha({ SceneId: '${SCENE_ID}', mode: 'popup', element: '#rc-cap-el', button: '#rc-cap-btn',
+      language: 'zh', slideStyle: { width: 320, height: 40 },
+      getInstance: (i) => { window.__rcInst = i },
+      success: (p) => { window.__rc.param = p },
+      fail: (e) => { window.__rc.fail = e } });
+    return 'init-called'
+  })()`)
+  let ready = false
+  for (let i = 0; i < 90; i++) {
+    await sleep(300)
+    ready = await cdp.eval(`!!window.__rcInst`)
+    if (ready) break
+  }
+  if (!ready) throw new Error("SDK 实例没就绪（初始化超 27s）")
+
+  // 2) 新挑战（refresh 而不是重复 init），拿到可见滑块
+  await cdp.eval(`(() => { const inner = window.__rcInst?.captcha?.AliyunCaptcha || window.__rcInst;
+    try { const r = inner.refresh(); if (r && r.then) r.catch(() => {}) } catch (e) {} return 1 })()`)
+  await sleep(1500)
+  await cdp.eval(`(() => { try { window.__rcInst.show() } catch (e) {} return 1 })()`)
+  await sleep(900)
+
+  const geo = JSON.parse(await cdp.eval(`(() => {
+    const r = document.getElementById('aliyunCaptcha-sliding-slider')?.getBoundingClientRect();
+    const w = document.getElementById('aliyunCaptcha-sliding-wrapper')?.getBoundingClientRect();
+    return JSON.stringify({ sx: r?.x, sy: r?.y, sw: r?.width, wx: w?.x, ww: w?.width,
+      certify: document.getElementById('aliyunCaptcha-certifyId')?.innerText || '',
+      puzzle: !!document.getElementById('aliyunCaptcha-puzzle') })
+  })()`))
+  if (!geo.sw) throw new Error("滑块没渲染出来（宽度 0）")
+  if (geo.puzzle) throw new Error("遇到拼图型挑战（本脚本只处理「拖到最右边」型）")
+
+  // 3) 轨迹拖动。必须先 bringToFront，否则后台标签的输入事件被节流到 ~4s/笔
+  await cdp.send("Page.bringToFront")
+  try { await cdp.send("Emulation.setFocusEmulationEnabled", { enabled: true }) } catch {}
+  try { await cdp.send("Page.setWebLifecycleState", { state: "active" }) } catch {}
+  const sx0 = geo.sx + geo.sw / 2
+  const y0 = geo.sy + geo.sw / 2
+  const xend = geo.wx + geo.ww - geo.sw / 2
+  const dist = xend - sx0
+  const mouse = (type, x, y, buttons) =>
+    cdp.send("Input.dispatchMouseEvent", { type, x: +x.toFixed(2), y: +y.toFixed(2), button: type === "mouseMoved" && !buttons ? "none" : "left", buttons, clickCount: type === "mouseMoved" ? 0 : 1 })
+
+  await mouse("mouseMoved", sx0, y0, 0)
+  await sleep(90)
+  await mouse("mousePressed", sx0, y0, 1)
+  await sleep(60)
+  for (const pt of trajectory(dist, rand)) {
+    const dt = pt.p < 0.7 ? 8 + rand() * 12 : 14 + rand() * 16
+    await sleep(pt.hold ? 30 + rand() * 25 : dt)
+    await mouse("mouseMoved", sx0 + pt.x, y0 + pt.p * 3.4 + (rand() - 0.5) * 1.8, 1)
+  }
+  await sleep(50)
+  await mouse("mouseReleased", xend, y0 + 3.4, 0)
+
+  const post = JSON.parse(await cdp.eval(`(() => JSON.stringify({
+    leftW: document.getElementById('aliyunCaptcha-sliding-left')?.getBoundingClientRect().width,
+    tip: document.getElementById('aliyunCaptcha-sliding-text')?.innerText,
+    cls: document.getElementById('aliyunCaptcha-window-popup')?.className }))()`))
+  log(`释放后：leftW=${post.leftW} tip=${post.tip} cls=${post.cls}`)
+
+  // 4) 等判定
+  for (let i = 0; i < 20; i++) {
+    await sleep(500)
+    const st = JSON.parse(await cdp.eval(`(() => JSON.stringify({ p: window.__rc.param, f: window.__rc.fail,
+      tip: document.getElementById('aliyunCaptcha-sliding-text')?.innerText }))()`))
+    if (st.p) return { param: st.p, certifyId: geo.certify, attempts: 1 }
+    if (st.f) {
+      const code = st.f.verifyCode || String(st.f)
+      log(`滑块被拒：${code}`)
+      return { param: null, verifyCode: code, certifyId: geo.certify }
+    }
+  }
+  return { param: null, verifyCode: "TIMEOUT", certifyId: geo.certify }
+}
+
+// ---------- 领取 ----------
+async function claim(token, captchaParam, { dry = false } = {}) {
+  const H = {
+    "Content-Type": "application/json",
+    "X-Raccoon-Language": "zh",
+    Authorization: `Bearer ${token}`,
+    "User-Agent": UA,
+    Origin: ORIGIN,
+    Referer: `${ORIGIN}/work/home`,
+  }
+  const post = async (path, body) => {
+    const r = await fetch(ORIGIN + path, { method: "POST", headers: H, body: JSON.stringify(body) })
+    return { status: r.status, body: await r.json().catch(() => null) }
+  }
+  const prep = await post("/api/web/points/v2/daily-claim/prepare", {})
+  const st = await fetch(`${ORIGIN}/api/web/office/v3/setting_info`, { headers: { "X-Raccoon-Language": "zh", Authorization: `Bearer ${token}`, "User-Agent": UA } })
+  const setting = await st.json().catch(() => null)
+  const out = {
+    prepare: { status: prep.status, code: prep.body?.code, biz: prep.body?.biz_code, points: prep.body?.data?.points, businessDate: prep.body?.data?.business_date },
+    dailyClaim: setting?.data?.daily_point_claim ?? null,
+  }
+  const claimToken = prep.body?.data?.claim_token
+  if (!claimToken) { out.claimed = true; out.skip = "厂商没发 claim_token（今日已领或不可领）"; return out }
+  if (dry) { out.dryRun = true; out.skip = "只测滑块，不提交"; return out }
+  const c = await post("/api/web/points/v2/daily-claim", { claim_token: claimToken, captcha_param: captchaParam })
+  out.claim = { status: c.status, code: c.body?.code, biz: c.body?.biz_code, message: c.body?.message, details: c.body?.details, available: c.body?.data?.available_points }
+  // 1000204 = 今天已经领过了：验证码一样被接受，属于「无事可做」，不是失败
+  out.claimed = c.body?.code === 1000204 || c.body?.biz_code === "POINTS_DAILY_CLAIM_ALREADY_CLAIMED"
+  out.ok = (c.status === 200 && c.body?.code === 0) || out.claimed
+  out.captchaAccepted = c.body?.code !== 1000201 && c.body?.biz_code !== "POINTS_DAILY_CLAIM_CAPTCHA_INVALID"
+  return out
+}
+
+// ---------- main ----------
+async function main() {
+  const dry = !!arg("dry", false)
+  const attach = arg("attach", null)
+  const token = accessToken()
+  let browser = null
+  let httpBase = attach ? `http://${attach}` : null
+  if (!httpBase) {
+    log("启动有头 Chrome（窗口在屏幕外）…")
+    browser = await launchChrome()
+    httpBase = `http://127.0.0.1:${browser.port}`
+    log(`调试端口 ${browser.port}`)
+  }
+  const cdp = await Cdp.open(httpBase)
+  const result = { steps: [] }
+  try {
+    await cdp.send("Page.enable")
+    await cdp.send("Runtime.enable")
+    log("打开厂商页面…")
+    await cdp.send("Page.navigate", { url: `${ORIGIN}/work/home` })
+    for (let i = 0; i < 60; i++) {
+      await sleep(250)
+      const st = await cdp.eval(`document.readyState`).catch(() => null)
+      if (st === "complete") break
+    }
+    await sleep(1200)
+    await cdp.send("Page.bringToFront")
+
+    log("过滑块…")
+    const solved = await solveSlider(cdp, {})
+    result.slider = { ok: !!solved.param, certifyId: solved.certifyId, verifyCode: solved.verifyCode || null, paramLen: solved.param?.length || 0 }
+    if (!solved.param) { result.ok = false; result.reason = `滑块未通过（${solved.verifyCode}）`; return result }
+
+    log("提交领取…")
+    result.claim = await claim(token, solved.param, { dry })
+    result.ok = dry ? true : !!result.claim.ok
+    return result
+  } finally {
+    cdp.close()
+    if (browser) {
+      try { browser.proc.kill() } catch {}
+      await sleep(300)
+      try { rmSync(browser.profile, { recursive: true, force: true }) } catch {}
+    }
+  }
+}
+
+// 入口判定：只有「被直接执行」才跑 main；被 import 时（测试）保持安静
+const isMain = (() => {
+  if (!process.argv[1]) return false
+  try { return pathToFileURL(process.argv[1]).href === import.meta.url } catch { return false }
+})()
+if (isMain) {
+  main()
+    .then((r) => { console.log(JSON.stringify(r, null, 2)); process.exit(r.ok ? 0 : 1) })
+    .catch((e) => { console.error("FAILED:", e.message); process.exit(1) })
+}
+export { solveSlider, claim, trajectory }

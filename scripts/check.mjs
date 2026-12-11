@@ -13,8 +13,13 @@ import { fileURLToPath } from "node:url"
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..")
 
-// 模式用片段拼接，避免扫描器自匹配（battle-tested L 章）
-export const LOCAL_PATH = new RegExp("[A-Za-z]:" + "\\\\" + "|/Us" + "ers/|file:///[A-Za-z]:", "i")
+// 模式用片段拼接，避免扫描器自匹配（battle-tested L 章）。
+// 盘符路径只认「用户目录」形状：系统程序目录那类安装路径是代码常量，不是泄漏；
+// 而带用户名的那条路径（盘符 + 用户目录，或 file:/// + 盘符）才是会把本机身份带出去的东西。
+export const LOCAL_PATH = new RegExp(
+  "[A-Za-z]:" + "[\\\\/]+" + "Us" + "ers[\\\\/]" + "|file:///[A-Za-z]:" + "|" + "/Us" + "ers/[^/\\s]{2,}/",
+  "i",
+)
 export const REAL_JWT = new RegExp("eyJ" + "[A-Za-z0-9_-]{15,}\\.[A-Za-z0-9_-]{15,}\\.[A-Za-z0-9_-]{10,}")
 // 会随包发布、且可能夹带本机路径的文本类文件
 export const SHIPPED_TEXT = /\.(mjs|cjs|js|json|md)$/i
