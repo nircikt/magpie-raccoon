@@ -615,3 +615,35 @@ rewriteSseModel 的 transform/flush/看门狗（第二十轮修后无罪），�
 - 旧代码对照（`git archive HEAD` 0.4.14 到临时目录跑同一份测试）：**0 过 2 红**。
 - 复现（修前）：折叠 chat.completion 后 choices[0].delta 缺失（只有 message）；
   折叠 "a\nb" 得 `data: a\nb\n\n`（b 行被丢）。
+
+## 0.4.16 — warmCatalog 尊重目录 TTL / 直接令牌须真 JWT
+
+第二十五轮全面自检。这一轮扫的是 **claim 等待态机**（readClaimWaits/
+claimWaitsToday/setClaimWait/dailyClaimInfo/claimHint/billsReadFailedOutcome，
+第十八轮磁盘权威修后无罪）、desktopAuthCandidates/desktopAuthPath/appDataDir
+（复核无罪）、manualSignIn/desktopSignIn/currentAuth/isStale/sameAccount
+（复核无罪）、exchangeAuthCode/buildAuthorizeUrl/parseCallbackInput、
+warmCatalog/fetchLiveModels 缓存判据，找到 2 处。
+
+### 修（2 处）
+
+1. **warmCatalog 早退不查 TTL → 网关路径长期用陈旧目录**
+   fetchLiveModels 的缓存命中查 `Date.now()-at < CATALOG_TTL_MS`（10 分钟），
+   warmCatalog 旧代码只查 `models && origin===base` 就早退——一旦缓存过就永不
+   刷新。网关每个请求只调 warmCatalog（不调 provider.models），目录过期后
+   thinking 级别长期陈旧。抽出共用判据 catalogCacheFresh(base, now)，两处统一，
+   TTL 到期即重新拉取。
+2. **parseCallbackInput 直接令牌不校验 JWT → 垃圾串造僵尸座位**
+   直粘 JWT/JSON 分支旧代码只查 access 非空。垃圾串（如 "a.b.c"）被当
+   access_token 收下 → toSuccessAuth 解不出 uid/expiry → 座位显示已登录但每个
+   请求 401。两分支都加 decodeJwtClaims(access) 校验，解不出即拒。
+
+### 实测
+
+- 单测：155 → **157**（新增 AR25-1…AR25-2），全绿；`scripts/check.mjs` CHECK PASS。
+- 旧代码对照（`git archive HEAD` 0.4.15 到临时目录跑同一份测试）：**0 过 2 红**。
+- AR19-1 夹具同步：原用假 JWT "aaa.bbb.ccc" 验证「直粘绕过 state 校验」，
+  第二十五轮起直接令牌须真 JWT，夹具换成可解码 JWT（原意图不变，垃圾拒绝由
+  AR25-2 覆盖）。
+- 复现（修前）：陈旧缓存（at 超 TTL）调 warmCatalog → fetch 0 次、at 不刷新；
+  parseCallbackInput("a.b.c") 收下返回 direct。

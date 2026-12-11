@@ -25,9 +25,12 @@ test("AR19-1 parseCallbackInput：expectedState 存在时缺 state 也要拒（�
   // 无 expectedState（不校验 state 的调用方）：缺 state 仍放行，行为不回退
   assert.deepEqual(parse("office-raccoon://auth/callback?code=abc", ""), { code: "abc" })
 
-  // 直粘 JWT / JSON 不受影响
-  assert.deepEqual(parse("aaa.bbb.ccc", S), { direct: { access: "aaa.bbb.ccc", refresh: "" } })
-  assert.deepEqual(parse('{"access_token":"aaa.bbb.ccc","refresh_token":"r"}', S), { direct: { access: "aaa.bbb.ccc", refresh: "r" } })
+  // 直粘 JWT / JSON 不受 state 校验影响（第二十五轮起直接令牌须是真 JWT，
+  // 故夹具用可解码的 JWT；垃圾串被拒由 AR25-2 覆盖）
+  const b64 = (o) => Buffer.from(JSON.stringify(o)).toString("base64url")
+  const JWT = `${b64({ alg: "HS256" })}.${b64({ sub: "u1", exp: 9999999999 })}.sig`
+  assert.deepEqual(parse(JWT, S), { direct: { access: JWT, refresh: "" } })
+  assert.deepEqual(parse(`{"access_token":"${JWT}","refresh_token":"r"}`, S), { direct: { access: JWT, refresh: "r" } })
 })
 
 test("AR19-2 maskPhone：恰好 11 位才 mask，12+ 位畸形串不当号码", async () => {

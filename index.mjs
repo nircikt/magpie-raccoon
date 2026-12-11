@@ -612,6 +612,13 @@ const catalogState = (globalThis.__magpieRaccoonCatalog ??= {
 })
 let catalogCache = catalogState.cache
 
+// 第二十五轮：缓存新鲜判据统一。fetchLiveModels 查 TTL，warmCatalog 旧代码
+// 不查——一旦缓存过就永不刷新，网关路径（每个请求只调 warmCatalog）长期用
+// 陈旧目录的 thinking 级别。两处共用同一判据，TTL 到期即重新拉取。
+function catalogCacheFresh(base, now = Date.now()) {
+  return !!(catalogCache.models && catalogCache.origin === base && now - catalogCache.at < CATALOG_TTL_MS)
+}
+
 function numOf(v) {
   const n = typeof v === "number" ? v : typeof v === "string" && v.trim() ? Number(v.trim()) : NaN
   return Number.isFinite(n) && n >= 0 ? n : undefined
@@ -812,7 +819,7 @@ function parseCatalog(payload) {
 const CATALOG_FAIL_MS = 30_000
 async function fetchLiveModels(token) {
   const base = llmBase()
-  if (catalogCache.models && catalogCache.origin === base && Date.now() - catalogCache.at < CATALOG_TTL_MS) {
+  if (catalogCacheFresh(base)) {
     return catalogCache.models
   }
   // 并发去重：GUI 刷新 + 网关预热同时到达时只发一次 catalog 请求
@@ -861,7 +868,7 @@ const catalogWarm = catalogState.warm
 
 async function warmCatalog(token) {
   const base = llmBase()
-  if (catalogCache.models && catalogCache.origin === base) return
+  if (catalogCacheFresh(base)) return
   if (catalogWarm.origin !== base) Object.assign(catalogWarm, { origin: base, retryAt: 0, pending: null })
   const w = catalogWarm
   if (!w.pending) {
@@ -1986,10 +1993,16 @@ function parseCallbackInput(raw, expectedState) {
     const access = stripBearer(obj?.access_token ?? obj?.accessToken)
     const refresh = stripBearer(obj?.refresh_token ?? obj?.refreshToken)
     if (!access) throw new Error("JSON 中缺少 access_token")
+    // 第二十五轮：直接令牌也要是真 JWT。旧代码只查非空，垃圾串（如 "a.b.c"）
+    // 被当 access_token 收下 → toSuccessAuth 解不出 uid/expiry → 僵尸座位
+    // （显示已登录但每个请求 401）。decodeJwtClaims 解不出就拒。
+    if (!decodeJwtClaims(access)) throw new Error("access_token 不是合法的 JWT，请粘贴完整的登录令牌")
     return { direct: { access, refresh } }
   }
   if (text.split(".").length === 3 && !text.includes("://")) {
-    return { direct: { access: stripBearer(text), refresh: "" } }
+    const access = stripBearer(text)
+    if (!decodeJwtClaims(access)) throw new Error("Token 不是合法的 JWT，请粘贴完整的 access_token")
+    return { direct: { access, refresh: "" } }
   }
   let u
   try {
@@ -2694,6 +2707,8 @@ export const _internal = {
   extractUserId,
   extractDisplayName,
   parseCatalog,
+  catalogCacheFresh,
+  warmCatalog,
   toSuccessAuth,
   claimWaiting,
   apiGetJson,
