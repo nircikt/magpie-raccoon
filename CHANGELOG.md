@@ -156,6 +156,25 @@ fork of `magpie-community/plugins` `packages/raccoon`（@magpie-community/openco
 
 测试：新增 `tests/audit-round9.test.mjs` 4 条（AE1–AE4：claimable→captcha+滑块提示+/work/home、claimed 新字段→done、关闭开关认流水→done、dailyClaimOf 未知状态不假报），全套 **81/81** 通过；`node scripts/check.mjs` CHECK PASS。领取状态文件测试改道临时目录，不污染真实配置。
 
+## 0.3.10 — 第十轮全面自检：最高余额共享态与单调性（2026-12-11）
+
+第十轮全量自检（入口/登录三链路/刷新单飞/目录/thinking 映射/账单/用量/领取/SSE/网关+host 双入口/测试与脚本）。查出 3 处，全部修复：
+
+1. **`topBalance` 是模块级 Map（陷阱 #90 违规）** —— 全文件唯一残留的模块级可变容器，其余共享态（`phoneByToken`/`renewState`/`catalogState`/`usageCache`/`claimState`）都挂 `globalThis`。同进程两份模块（网关对话 + GUI 模型测试）各记一份最高余额，彼此只跟自己的旧值取 max。改为 `globalThis.__magpieRaccoonTop`。
+2. **`saveTop` 会把磁盘上的更高 top 写低** —— 原实现只比相等（`prev.top === top` 才跳过），另一实例/另一宿主进程刚写过更高值时，较小的 top 直接覆盖，最高水位被抹掉，花费用量随即读小（plugins #1030 那类「花费用量又变 0」）。改为同一组发放内取两者较大值；发放集合变化时照旧重新起算。
+3. **`usage()` 只认本进程缓存** —— 改为每次把磁盘上的 top 一并纳入 `Math.max`，另一实例/重启前见过的更高余额不再丢。
+
+附带精确性：`exchangeAuthCode` 的失效码判断由 `payload?.code === 200035` 改为 `Number(payload?.code) === 200035`——厂商在部分端点回字符串码，与 `callRefreshApi`/信封判定的归一化写法一致。
+
+实测对照（磁盘已有 top=10000，另一实例缓存 9950 写回）：
+
+| | top 文件结果 | 花费用量读数 |
+|---|---|---|
+| 0.3.9 | 9950（被写低） | 0（本该 50） |
+| 0.3.10 | 10000（保持） | 50 |
+
+测试：新增 `tests/audit-round10.test.mjs` 4 条（AF1 globalThis 共享态通则、AF2 不写低、AF3 换组重算、AF4 跨组返回 0），全套 **85/85** 通过，`node scripts/check.mjs` CHECK PASS。AF1–AF4 指向 0.3.9 装机副本时 0/4（复现），指向修复后 4/4。
+
 ## 上游版本历史
 
 0.1.17 及更早见 [magpie-community/plugins](https://github.com/magpie-community/plugins) 与其 registry。

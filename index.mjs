@@ -1257,7 +1257,10 @@ async function availablePoints(token) {
 // or expired grant changes the set and starts it again. It is kept on disk
 // too (plugins #1182: what was spent read 0 again after every restart), one
 // entry per account, so a restarted host goes on from the same top.
-const topBalance = new Map()
+// 挂 globalThis（陷阱 #90）：同一进程里「网关对话」与「GUI 模型测试」各加载
+// 一份模块，模块级 Map 会让两份各记一份最高余额——各自只跟自己的旧值取 max，
+// 谁后读到自己较小的缓存就把磁盘上的更高值写低，花费用量随即读小。
+const topBalance = (globalThis.__magpieRaccoonTop ??= new Map())
 
 const topBalanceFile = () =>
   process.env.RACCOON_TOP_BALANCE_FILE ||
@@ -1286,8 +1289,14 @@ function saveTop(account, grants, top) {
   try {
     const file = topBalanceFile()
     const all = readTops()
-    if (all[account]?.grants === grants && all[account]?.top === top) return
-    all[account] = { grants, top }
+    // 「最高余额」只能往上走：同一组发放下，别的宿主进程（或另一份模块）刚写过
+    // 一个更高的 top 时，写回一个更小的值会把最高水位抹掉，花费用量随即读小
+    // （plugins #1030 那类「花费用量又变 0」）。同组发放取两者的较大值。
+    const prev = all[account]
+    const kept = prev?.grants === grants ? Number(prev?.top) : NaN
+    const next = Number.isFinite(kept) && kept > 0 ? Math.max(kept, top) : top
+    if (prev?.grants === grants && prev?.top === next) return
+    all[account] = { grants, top: next }
     mkdirSync(dirname(file), { recursive: true })
     const tmp = `${file}.${process.pid}.tmp`
     writeFileSync(tmp, JSON.stringify(all))
@@ -1381,8 +1390,9 @@ async function queryUsage(token, account = "") {
   if (grantedFromBills > 0 && avail > grantedFromBills && avail - grantedFromBills <= avail / 10) {
     const grants = createHash("sha256").update(grantKeys.sort().join("\n")).digest("hex")
     const key = `${account}\n${grants}`
-    if (!topBalance.has(key)) topBalance.set(key, savedTop(account, grants))
-    const top = Math.max(avail, topBalance.get(key))
+    // 每次都把磁盘上的 top 一并读进来：另一份模块实例/宿主进程可能已经见过
+    // 更高的余额，只认本进程缓存会把那一截丢掉。
+    const top = Math.max(avail, topBalance.get(key) ?? 0, savedTop(account, grants))
     topBalance.set(key, top)
     saveTop(account, grants, top)
     grantedFromBills = top
@@ -1712,7 +1722,7 @@ async function exchangeAuthCode(code) {
     signal: AbortSignal.timeout(30_000),
   })
   const payload = await res.json().catch(() => ({}))
-  if (payload?.code === 200035) {
+  if (Number(payload?.code) === 200035) {
     throw new Error("授权码已失效，请重新发起网页登录")
   }
   const data = payload?.data ?? {}
@@ -2356,6 +2366,9 @@ export const RaccoonAuthPlugin = async ({ client, magpie } = {}) => {
 
 export const _internal = {
   topBalance,
+  savedTop,
+  saveTop,
+  topBalanceFile,
   browserSignIn,
   desktopAuthPath,
   desktopAuthCandidates,
