@@ -1638,6 +1638,44 @@ async function runAutoClaim(token, timeoutMs, deps) {
   })
 }
 
+// 文案不能撒谎：0.4.4 的预检在「今日已领」时 0.2 秒返回 ok:true，但那一刻**一个领取
+// 请求都没提交**。旧代码一律写「自动领取成功 +300」，是假陈述。只有拿到 code 0 的响应
+// 才算真领取；预检短路单独说一句。
+function autoClaimNote(autoClaim, claim) {
+  if (!autoClaim) return ""
+  if (!autoClaim.ok) {
+    if (autoClaim.skipped) return ""
+    return claim === "claimable" ? `自动领取未成（${autoClaim.reason || "未知原因"}）` : ""
+  }
+  const c = autoClaim?.detail?.claim || {}
+  const real = !!c.claim && (c.claim.code === 0 || c.claim.biz === "OK")
+  if (real) return "自动领取成功"
+  if (c.claimed) return "预检确认今日已领取（未重复提交）"
+  return `自动领取完成${c.skip ? `（${c.skip}）` : ""}`
+}
+
+// 厂商说 claimed 但当日账单没有 daily_grant 时不能报「已领取」——那是 BUG-I 式假签到。
+// 单提出来是为了能离线测（第十四轮：这条分支以前是死代码，永远走不到）。
+function claimedOutcome(hasDailyBill, autoNote) {
+  const note = String(autoNote || "")
+  if (hasDailyBill) {
+    if (!note) return { outcome: "done", message: "今日每日积分已领取" }
+    // 预检短路的 note 本身已经说了「已领取」，再套括号就成了
+    // 「已领取（预检确认今日已领取（未重复提交））」——嵌套又重复。
+    return {
+      outcome: "done",
+      message: note.includes("已领取") ? `今日每日积分：${note}` : `今日每日积分已领取（${note}）`,
+    }
+  }
+  return {
+    outcome: "inactive",
+    message: note
+      ? `${note}，但收入账单里还没有今天的 daily_grant（等入账后再看）`
+      : "厂商标记今日已领取，但收入账单里还没有今天的 daily_grant（等入账后再看）",
+    until: new Date(Date.now() + CHECKIN_RECHECK_MS).toISOString(),
+  }
+}
+
 function claimHint(points = 0) {
   const amount = points > 0 ? `今日 ${points} 分` : "今日"
   return `${amount}每日积分还没领：厂商服务端强制校验滑块，没有真实验证令牌的领取请求会被直接拒绝（1000201）。自动领取没成（多半是本机没有 Chrome/Edge，或被风控拦了），请今天 24:00 前打开 ${CLAIM_PAGE} →「资源用量 › 积分明细」点「每日积分领取」，拖一次滑块即到账。`
@@ -1772,11 +1810,7 @@ async function performCheckIn(a, save) {
   setClaimWait(usageAccount(a), claim === "claimable" ? today : "")
   // 说清「今天几分待领」，别只给一句「需要验证码」
   const hint = claim === "claimable" ? claimHint(claimPoints) : ""
-  const autoNote = autoClaim?.ok
-    ? `自动领取成功${claimPoints > 0 ? ` +${claimPoints}` : ""}`
-    : claim === "claimable" && autoClaim && !autoClaim.skipped
-      ? `自动领取未成（${autoClaim.reason || "未知原因"}）`
-      : ""
+  const autoNote = autoClaimNote(autoClaim, claim)
 
   let onboardingPts = 0
   const accountKey = a?.uid || a?.accountId || a?.access
@@ -1832,10 +1866,14 @@ async function performCheckIn(a, save) {
   if (claim === "claimable") {
     return { outcome: "captcha", message: autoNote ? `${autoNote}；${hint}` : hint }
   }
+  // 先看账单再信 setting：claim === "claimed" 时旧代码直接 return，下面那条
+  // after.some(daily_grant) 永远走不到（死代码）。厂商把状态置成 claimed 而当日
+  // daily_grant 还没入账时，报「今日每日积分已领取」就是 BUG-I 的翻版（假签到）。
+  const hasDailyBill = after.some((item) => String(item?.biz_type ?? "") === "daily_grant")
   if (claim === "claimed") {
-    return { outcome: "done", message: autoClaim?.ok ? `今日每日积分已领取（${autoNote}）` : "今日每日积分已领取" }
+    return claimedOutcome(hasDailyBill, autoNote)
   }
-  if (after.some((item) => String(item?.biz_type ?? "") === "daily_grant")) {
+  if (hasDailyBill) {
     return { outcome: "done", message: "今日已签到" }
   }
   return {
@@ -2588,6 +2626,8 @@ export const _internal = {
   dailyClaimInfo,
   autoClaimDaily,
   lastJsonObject,
+  autoClaimNote,
+  claimedOutcome,
   claimHint,
   claimWaitsToday,
   setClaimWait,

@@ -172,3 +172,17 @@ RC_ACCESS_TOKEN=... node scripts/claim-captcha.mjs       # 免读 plugin-auth.js
 | `claimable` | 走完整流程：起浏览器 → 过滑块 → 提交 | 38–44 s |
 
 `--dry` 不做预检，专门用来单独验证滑块链路。
+
+### 9.1 不许假报「已领取」（0.4.5）
+
+预检短路时**没有提交任何领取请求**，所以文案必须分开：
+
+| 情况 | 文案 |
+|---|---|
+| 拿到 `code 0` 的提交响应 | `自动领取成功` |
+| 预检说 claimed（本次没提交） | `预检确认今日已领取（未重复提交）` |
+| 预检说 claimed 但当日账单无 `daily_grant` | outcome 降级 `inactive`：「厂商标记今日已领取，但账单里还没有今天的 daily_grant」 |
+| 超时/失败 | `自动领取未成（原因）` |
+
+当日账单实测（2026-12-11）：`biz_type=daily_grant`、`event_name=每日积分发放`、`points=300`
+—— 判据就是 `biz_type === "daily_grant"`。

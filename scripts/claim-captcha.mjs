@@ -89,8 +89,9 @@ const freePort = () => new Promise((res, rej) => {
 })
 
 // 被 kill / 超时 / 断电时 finally 不会执行，临时 profile 会留在 %TMP%。
-// 每 11 次失败就攒出上百 MB，所以：开跑前扫掉五分钟前的旧 profile，并挂一个 exit 兜底。
-// （五分钟而不是一小时：脚本自身 180 s 封顶，宿主杀树后残留的目录很快就该被清掉。）
+// 每 11 次失败就攒出上百 MB，所以：开跑前扫掉三十分钟前的旧 profile，并挂一个 exit 兜底。
+// 为什么不能更短：第十四轮实测有一次页面加载挂起 >5 分钟，5 分钟阈值会把**另一个正在跑**
+// 的实例的目录删掉（Chrome 当场崩）。脚本自身 180 s 封顶，30 分钟只清真正的陈尸。
 function waitExit(proc, ms = 5000) {
   return new Promise((res) => {
     if (!proc || proc.exitCode !== null) return res(true)
@@ -127,7 +128,7 @@ async function removeProfile(dir, tries = 16, delayMs = 350) {
   return false
 }
 
-function sweepStaleProfiles(maxAgeMs = 300_000) {
+function sweepStaleProfiles(maxAgeMs = 1_800_000) {
   const base = tmpdir()
   let names = []
   try { names = readdirSync(base) } catch { return 0 }
@@ -369,8 +370,12 @@ async function claim(token, captchaParam, { dry = false } = {}) {
     return { status: r.status, body: await r.json().catch(() => null) }
   }
   const prep = await post("/api/web/points/v2/daily-claim/prepare", {})
-  const st = await fetch(`${ORIGIN}/api/web/office/v3/setting_info`, { headers: { "X-Raccoon-Language": "zh", Authorization: `Bearer ${token}`, "User-Agent": UA } })
-  const setting = await st.json().catch(() => null)
+  // setting_info 只是旁证：网络抖一下不该让「滑块已经过了」的这次提交白扔。
+  let setting = null
+  try {
+    const st = await fetch(`${ORIGIN}/api/web/office/v3/setting_info`, { headers: { "X-Raccoon-Language": "zh", Authorization: `Bearer ${token}`, "User-Agent": UA } })
+    setting = await st.json().catch(() => null)
+  } catch {}
   const out = {
     prepare: { status: prep.status, code: prep.body?.code, biz: prep.body?.biz_code, points: prep.body?.data?.points, businessDate: prep.body?.data?.business_date },
     dailyClaim: setting?.data?.daily_point_claim ?? null,
@@ -422,6 +427,10 @@ async function main() {
     const pc = await precheck(token)
     if (pc.status === 401 || pc.status === 403) {
       return { ok: false, reason: `令牌不可用（HTTP ${pc.status}），跳过自动领取`, precheck: pc }
+    }
+    // 活动关掉了就没有 claimable 可言，别为它起浏览器
+    if (pc.daily && pc.daily.enabled === false) {
+      return { ok: false, reason: "每日积分活动未开启，跳过自动领取", precheck: pc }
     }
     if (pc.daily && pc.daily.status === "claimed") {
       return { ok: true, reason: "今日已领取，无需再过验证码", precheck: pc, claim: { claimed: true, skip: "今日已领取" } }
@@ -483,7 +492,10 @@ if (isMain) {
   // 这里自己封顶，exit 钩子负责杀树 + 删 profile。
   const totalMs = Number(process.env.RC_CLAIM_TOTAL_MS) || 180_000
   setTimeout(() => {
-    console.error(`[claim] 总超时（${Math.round(totalMs / 1000)}s），中止`)
+    // 也要打 JSON：宿主只认尾部 JSON，光打 stderr 会显示成「脚本失败」，看不出是超时
+    const reason = `总超时（${Math.round(totalMs / 1000)}s）`
+    console.error(`[claim] ${reason}，中止`)
+    console.log(JSON.stringify({ ok: false, reason }, null, 2))
     process.exit(2)
   }, totalMs)
   main()

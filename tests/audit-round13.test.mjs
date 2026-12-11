@@ -110,3 +110,49 @@ test("AR7 脚本非零退出且无 JSON → 失败且 reason 有值", async () =
   assert.equal(r.ok, false)
   assert.equal(r.reason, "脚本失败")
 })
+
+// ---- 第十四轮：文案不能撒谎 + 假签到防线 ----
+
+test("AR8 autoClaimNote：真拿到 code 0 才说「自动领取成功」", async () => {
+  const { _internal } = await import(url("index.mjs"))
+  const note = _internal.autoClaimNote({ ok: true, detail: { claim: { ok: true, claim: { status: 200, code: 0 } } } }, "claimed")
+  assert.equal(note, "自动领取成功")
+})
+
+test("AR9 autoClaimNote：预检短路（一个领取请求都没提交）不许说「自动领取成功」", async () => {
+  const { _internal } = await import(url("index.mjs"))
+  const detail = { ok: true, reason: "今日已领取，无需再过验证码", claim: { claimed: true, skip: "今日已领取" } }
+  const note = _internal.autoClaimNote({ ok: true, detail }, "claimed")
+  assert.equal(note, "预检确认今日已领取（未重复提交）")
+  assert.doesNotMatch(note, /自动领取成功/)
+})
+
+test("AR10 autoClaimNote：失败给原因，主动跳过不吵人", async () => {
+  const { _internal } = await import(url("index.mjs"))
+  assert.match(
+    _internal.autoClaimNote({ ok: false, reason: "超时 240s" }, "claimable"),
+    /自动领取未成（超时 240s）/,
+  )
+  assert.equal(_internal.autoClaimNote({ ok: false, skipped: "RACCOON_AUTO_CLAIM=0" }, "claimable"), "")
+  assert.equal(_internal.autoClaimNote(null, "claimed"), "")
+})
+
+test("AR11 claimedOutcome：厂商说已领但账单没有 daily_grant → 不许报「已领取」", async () => {
+  const { _internal } = await import(url("index.mjs"))
+  const bad = _internal.claimedOutcome(false, "预检确认今日已领取（未重复提交）")
+  assert.equal(bad.outcome, "inactive", "假签到必须降级成 inactive")
+  assert.match(bad.message, /还没有今天的 daily_grant/)
+  assert.ok(bad.until, "要给重新检查时间")
+  const ok = _internal.claimedOutcome(true, "")
+  assert.equal(ok.outcome, "done")
+  assert.equal(ok.message, "今日每日积分已领取")
+  assert.match(_internal.claimedOutcome(true, "自动领取成功").message, /自动领取成功/)
+})
+
+test("AR12 claimedOutcome：预检短路的文案不许嵌套重复「已领取」", async () => {
+  const { _internal } = await import(url("index.mjs"))
+  const note = "预检确认今日已领取（未重复提交）"
+  const m = _internal.claimedOutcome(true, note).message
+  assert.equal(m, "今日每日积分：预检确认今日已领取（未重复提交）")
+  assert.doesNotMatch(m, /已领取（预检确认今日已领取/)
+})

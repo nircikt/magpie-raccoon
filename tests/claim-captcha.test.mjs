@@ -10,7 +10,7 @@ import { tmpdir } from "node:os"
 import { join, dirname } from "node:path"
 import { fileURLToPath } from "node:url"
 
-import { trajectory, claim, sweepStaleProfiles, normalizeToken, assertRuntime } from "../scripts/claim-captcha.mjs"
+import { trajectory, claim, sweepStaleProfiles, normalizeToken, assertRuntime, precheck } from "../scripts/claim-captcha.mjs"
 import { leaksOf, LOCAL_PATH } from "../scripts/check.mjs"
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..")
@@ -207,19 +207,63 @@ test("AK15 assertRuntime：没有内置 WebSocket 时报「需要 Node 22+」而
   } finally { globalThis.WebSocket = saved }
 })
 
-test("AK16 sweepStaleProfiles：默认阈值也清十分钟前的目录，新的绝不动", () => {
+test("AK16 sweepStaleProfiles：默认阈值清四十分钟前的，十分钟前的绝不动（防互删正在跑的实例）", () => {
   const base = tmpdir()
+  const forty = mkdtempSync(join(base, "rc-claim-profile-"))
   const tenMin = mkdtempSync(join(base, "rc-claim-profile-"))
-  const fresh = mkdtempSync(join(base, "rc-claim-profile-"))
   try {
-    const past = new Date(Date.now() - 10 * 60_000)
-    utimesSync(tenMin, past, past)
+    const old = new Date(Date.now() - 40 * 60_000)
+    const recent = new Date(Date.now() - 10 * 60_000)
+    utimesSync(forty, old, old)
+    utimesSync(tenMin, recent, recent)
     sweepStaleProfiles()
-    assert.equal(existsSync(tenMin), false, "默认阈值应清掉十分钟前的目录")
-    assert.equal(existsSync(fresh), true)
+    assert.equal(existsSync(forty), false, "四十分钟前的陈尸应清掉")
+    // 第十四轮实测有一次页面加载挂起 >5 分钟；阈值太短会把**另一个正在跑**的实例目录删掉
+    assert.equal(existsSync(tenMin), true, "十分钟前的目录可能是另一个正在跑的实例，不能删")
   } finally {
-    for (const d of [tenMin, fresh]) { try { rmSync(d, { recursive: true, force: true }) } catch {} }
+    for (const d of [forty, tenMin]) { try { rmSync(d, { recursive: true, force: true }) } catch {} }
   }
+})
+
+test("AK17 claim：setting_info 网络抖动不许让已过滑块的这次提交白扔", async () => {
+  const s = stubFetch((path) => {
+    if (path.endsWith("/prepare")) return PREPARE_OK
+    if (path.endsWith("/setting_info")) throw new Error("socket hang up")
+    return { status: 200, body: { code: 0, biz_code: "OK", data: { available_points: 3300 } } }
+  })
+  try {
+    const out = await claim("tkn", "real-param")
+    assert.equal(out.ok, true, "旁证接口抖动不该把正事搞砸")
+    assert.equal(out.dailyClaim, null)
+  } finally { s.restore() }
+})
+
+test("AK18 precheck：401 立刻判定令牌不可用（不白起浏览器）", async () => {
+  const s = stubFetch(() => ({ status: 401, body: { code: 401, message: "unauthenticated" } }))
+  try {
+    const pc = await precheck("bad-token")
+    assert.equal(pc.status, 401)
+    assert.equal(pc.daily, null)
+  } finally { s.restore() }
+})
+
+test("AK19 precheck：读得到 setting 时带出 daily_point_claim", async () => {
+  const s = stubFetch(() => SETTING_CLAIMED)
+  try {
+    const pc = await precheck("ok")
+    assert.equal(pc.status, 200)
+    assert.equal(pc.daily.status, "claimed")
+    assert.equal(pc.daily.enabled, true)
+  } finally { s.restore() }
+})
+
+test("AK20 precheck：网关空体（502）不假装读到了状态", async () => {
+  const s = stubFetch(() => ({ status: 502, body: null }))
+  try {
+    const pc = await precheck("ok")
+    assert.equal(pc.status, 502)
+    assert.equal(pc.daily, null)
+  } finally { s.restore() }
 })
 
 // ---- 发布清单 & 泄漏门 ----

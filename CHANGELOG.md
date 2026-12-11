@@ -297,3 +297,21 @@ fork of `magpie-community/plugins` `packages/raccoon`（@magpie-community/openco
   `WebSocket is not defined`；脚本异常也输出 JSON，宿主侧不再显示成「脚本失败」。
 - 清扫阈值 15 分钟 → 5 分钟（脚本自身 180 s 封顶）。
 - 测试 107 → **119**（AK12–AK16、AR1–AR7）。
+
+## 0.4.5 — 不许假报「已领取」+ 清扫不再互删 + 诊断说人话
+
+- **死代码 / 假签到**：`performCheckIn` 里 `claim === "claimed"` 直接 return，后面那条
+  `after.some(daily_grant)` 永远走不到。厂商把状态置成 claimed 而当日账单还没入账时，
+  报「今日每日积分已领取」就是 BUG-I 的翻版。现在先看账单：有 `daily_grant` 才说
+  「已领取」，没有就说「厂商标记已领取，但账单里还没有今天的 daily_grant」并给重查时间。
+- **文案撒谎**：0.4.4 的预检在今日已领时 0.2 s 返回 ok，那一刻**一个领取请求都没提交**，
+  旧代码却写「自动领取成功 +300」。新增 `autoClaimNote()`：只有拿到 `code 0` 的响应才说
+  「自动领取成功」，预检短路说「预检确认今日已领取（未重复提交）」。
+- **旁证接口抖动不再毁正事**：`claim()` 里 `setting_info` 只是旁证，网络抛错原来会让
+  「滑块已经过了」的这次提交整体失败。现在包 try/catch，`dailyClaim` 记 `null`。
+- **清扫阈值 5 → 30 分钟**：本轮实测有一次页面加载挂起 >5 分钟，5 分钟阈值会把**另一个
+  正在跑**的实例目录删掉。脚本自身 180 s 封顶，30 分钟只清真正的陈尸。
+- **看门狗输出 JSON**：`RC_CLAIM_TOTAL_MS` 触发时原来只打 stderr，宿主显示成「脚本失败」；
+  现在打 `{"ok":false,"reason":"总超时（180s）"}` 并 exit 2（实测 `RC_CLAIM_TOTAL_MS=1` → exit=2）。
+- **precheck 认 enabled=false**：活动关闭时直接返回，不再为一个不可能的 claimable 起浏览器。
+- 测试 119 → **127**（AK16 改为「防互删」语义、AK17–AK20、AR8–AR11）。
