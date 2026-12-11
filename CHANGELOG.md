@@ -752,3 +752,41 @@ runsOutAt、dailySoonestAt 统一走它。
 - 修后：isoDateOrNull("not-a-date"/null/""/NaN/{}/8.64e15+1)=null，
   (0)="1970-01-01T00:00:00.000Z"，(1790000000000)/("1790000000000")/
   ("2026-12-11T00:00:00+08:00") 正确 ISO。
+
+## 0.4.20 — skill 评估后加固：网层重试收紧 / 三函数输入守卫 / CI
+
+第二十九轮。按 dsh-plugin-dev skill §8 清单做完整评估后，把「可离线实证」的
+防御深度项落地（include_usage 需先探测厂商支持，本轮不盲加）。
+
+### 修（3 处加固 + 1 配套）
+
+1. **POST 网层错误重试收紧（双计费窗口）**
+   loader 网层 catch（连接重置/DNS，响应头都没拿到）旧代码跟着 retryMax=3
+   重试 3 次。skill §4 保守红线是「POST 绝不重试＝双倍计费」；fork 区分发送前
+   连接失败（安全）与响应层错误（流式/超时/524 不重试），但「上游已收到、响应前
+   重置」无法区分，多重试一次就多一个双计费窗口。新增独立 netRetryMax()
+   （RACCOON_NET_RETRY_MAX，默认 1），网层只重试 1 次（1+1=2 次出网），把窗口
+   压到最小又保留连接抖动韧性；=0 完全关、调大自担风险。HTTP 瞬态重试仍 retryMax=3。
+2. **beijingTodayKey 非法/越界 nowMs 守卫**
+   NaN/Infinity/超 Date 范围（±8.64e15，+8h 溢出）时旧代码 toISOString 抛
+   Invalid time value。退回当前时刻。调用点今天都用无参 Date.now()，防御深度。
+3. **restrictedSaid 非字符串 text 守卫**
+   text 为 null/数字/对象时旧代码 text.includes 抛。改 String(text ?? "")。
+   调用点今天恒为 res.text() 字符串，防御深度。
+4. **canonical BigInt 守卫（body-slim）**
+   BigInt 让 JSON.stringify 抛「Do not know how to serialize a BigInt」。
+   JSON.parse 永不产 BigInt（调用点安全），显式按十进制字符串规范化，既不崩
+   又保持单射（不同 BigInt 不碰撞，无损契约不破）。
+5. **CI 工作流**（.github/workflows/ci.yml）
+   push/PR 到 main 自动跑 node --test + scripts/check.mjs，ubuntu+windows 双矩阵、
+   Node 24。此前测试只本地跑，无推送自动回归。
+
+### 实测
+
+- 单测：163 → **166**（新增 AR29-1…AR29-3），全绿；`scripts/check.mjs` CHECK PASS。
+- 旧代码对照（`git archive HEAD` 0.4.19 到临时目录跑同一份测试）：**0 过 3 红**。
+  AR29-3 行为级：mock fetch 让 chat 抛 ECONNRESET，旧代码出网 4 次（1+3），
+  新代码 2 次（1+1）。
+- 复现（修前）：beijingTodayKey(NaN) 抛；restrictedSaid(null,null) 抛；
+  dedupeMessages([{...,big:1n}]) 抛；网层错误重试 3 次。
+- 修后：上述全部不崩/收敛；netRetryMax 默认 1、可调 0/2。

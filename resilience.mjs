@@ -148,6 +148,13 @@ export function backoffMs(attempt) {
 }
 
 export const retryMax = () => Math.max(0, Math.trunc(envNum("RACCOON_RETRY_MAX", 3)))
+// 第二十九轮：网层错误（连接重置/DNS，响应头都没拿到）的重试上限独立于 HTTP
+// 瞬态重试。skill §4 保守红线是「POST 绝不重试＝双倍计费」；fork 区分「发送前
+// 连接失败」（上游大概率没收到，重发安全）与响应层错误（流式/超时/524 不重试）。
+// 但「上游已收到请求、响应前连接重置」无法区分，多重试一次就多一个双计费窗口。
+// 默认只重试 1 次（旧代码跟着 retryMax=3 重试 3 次），把窗口压到最小又保留连接
+// 抖动韧性。RACCOON_NET_RETRY_MAX=0 完全关掉（最保守），调大自担双计费风险。
+export const netRetryMax = () => Math.max(0, Math.trunc(envNum("RACCOON_NET_RETRY_MAX", 1)))
 // 默认 0 = 不给 chat 请求加超时（流式长回答不能被计时器掐断）；需要时用环境变量开。
 export const chatTimeoutMs = () => Math.max(0, envNum("RACCOON_CHAT_TIMEOUT_MS", 0))
 // 非流式兜底（第六轮自检）：流式有 idle+total 双看门狗，非流式原来默认

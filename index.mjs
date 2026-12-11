@@ -26,6 +26,7 @@ import {
   retryAfterMsOf,
   backoffMs,
   retryMax,
+  netRetryMax,
   chatTimeoutMs,
   nonStreamTimeoutMs,
   sleep,
@@ -59,7 +60,9 @@ const RESTRICTED_REST_S = 3 * 3600
 
 function restrictedSaid(payload, text) {
   if ([payload?.code, payload?.error?.code].some((c) => c != null && String(c).trim() === String(RESTRICTED_CODE))) return true
-  return text.includes(`[${RESTRICTED_CODE}]`)
+  // 第二十九轮：text 非字符串（null/数字/对象）不再抛——调用点今天恒为 res.text()
+  // 字符串，这是防御深度。
+  return String(text ?? "").includes(`[${RESTRICTED_CODE}]`)
 }
 
 async function restrictedAnswer(res, signInState) {
@@ -1186,7 +1189,11 @@ async function apiGetJson(path, token, extraHeaders = {}, method = "GET") {
 }
 
 function beijingTodayKey(nowMs = Date.now()) {
-  return new Date(nowMs + 8 * 3600_000).toISOString().slice(0, 10)
+  // 第二十九轮：非法/越界 nowMs 不再抛 Invalid time value——NaN/Infinity/超 Date
+  // 范围（±8.64e15）时退回当前时刻。调用点今天都用无参 Date.now()，这是防御深度。
+  let ms = Number.isFinite(nowMs) ? nowMs : Date.now()
+  if (Math.abs(ms + 8 * 3600_000) > 8.64e15) ms = Date.now()
+  return new Date(ms + 8 * 3600_000).toISOString().slice(0, 10)
 }
 
 // 第二十八轮：厂商日期值不可信。queryUsage 的 until 直接 new Date(pro_expired_time)
@@ -2564,8 +2571,10 @@ export const RaccoonAuthPlugin = async ({ client, magpie } = {}) => {
                   )
                   break
                 }
-                // 网层错误（连接重置/DNS 等）：瞬态，退避重试
-                if (attempt < maxRetries) {
+                // 网层错误（连接重置/DNS 等，响应头都没拿到）：大概率发送前失败，
+                // 重发安全；但无法排除「上游已收到、响应前重置」，故只重试 netRetryMax
+                // 次（默认 1，独立于 HTTP 瞬态 retryMax=3），把双计费窗口压到最小。
+                if (attempt < netRetryMax()) {
                   attempt += 1
                   await sleep(backoffMs(attempt))
                   continue
@@ -2811,6 +2820,7 @@ export const _internal = {
   retryAfterMsOf,
   backoffMs,
   retryMax,
+  netRetryMax,
   chatTimeoutMs,
   nonStreamTimeoutMs,
   CLAIM_OPENED,

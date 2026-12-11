@@ -19,6 +19,10 @@
 // 键序不同不影响判等，未枚举字段一律参与比较。
 function canonical(value) {
   if (value === undefined) return "null"
+  // 第二十九轮：BigInt 会让 JSON.stringify 抛「Do not know how to serialize a
+  // BigInt」。JSON.parse 永不产 BigInt（调用点今天安全），但防御深度：显式按
+  // 其十进制字符串规范化，既不崩又保持单射（不同 BigInt 不碰撞）。
+  if (typeof value === "bigint") return JSON.stringify(value.toString())
   if (value === null || typeof value !== "object") return JSON.stringify(value) ?? "null"
   if (Array.isArray(value)) return "[" + value.map(canonical).join(",") + "]"
   return "{" + Object.keys(value).sort().map((k) => JSON.stringify(k) + ":" + canonical(value[k])).join(",") + "}"
