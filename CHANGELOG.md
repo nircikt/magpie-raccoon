@@ -275,3 +275,25 @@ fork of `magpie-community/plugins` `packages/raccoon`（@magpie-community/openco
   插件侧只在 240 s 时 kill，脚本连清理都来不及。现在自己封顶 `RC_CLAIM_TOTAL_MS`（默认 180 s），
   超时打 `[claim] 总超时` 并以 exit 2 退出，`exit` 钩子同步杀树 + 删 profile。
 - 实测（装机前的仓库版）：`--dry` 全程 **41.7 s**，`slider.ok=true`、`paramLen=280`、`CertifyId: sscQyctkBE`。
+
+## 0.4.4 — 宿主侧三处真缺陷 + 令牌预检（省掉 38 秒白烧）
+
+- **超时不杀进程树**：`autoClaimDaily` 超时只调 `child.kill()`。Windows 上那是
+  `TerminateProcess`，脚本里的 `exit`/`SIGINT` 钩子**不会**执行 → 屏幕外 Chrome 变孤儿、
+  锁住用户目录。现在超时走 `taskkill /PID <pid> /T /F`（非 Windows 用 `SIGKILL`）。
+- **同账号不再并发起浏览器**：GUI 与 chat 是两份模块副本（陷阱 #90），两个 checkin 会各起
+  一个屏幕外浏览器抢同一个挑战。改成 `globalThis.__magpieRaccoonAutoClaim.inflight` 单飞。
+- **尾部 JSON 解析**：原来是 `/\{[\s\S]*\}\s*$/`（从**第一个** `{` 贪婪到末尾），脚本日志里
+  只要出现一个 `{` 就整体解析失败 → 明明领到了却报「脚本失败」。改成从尾部做括号配平。
+- **超时前已出结果不再判失败**：`done` 之前先看 `out` 里有没有完整 JSON。
+- **令牌预检**：令牌失效/被限流时原来要白起浏览器、白过一遍滑块，最后才 401。现在先打一次
+  `setting_info`：401/403 立刻失败，`daily_point_claim.status === "claimed"` 直接返回。
+  实测今日已领时 **38 s → 0.2 s**，一次浏览器都不起。
+- **prepare 失败不再假报「今日已领取」**：原来只要没拿到 `claim_token` 就写「今日已领或不可领」，
+  把 429 限流说成已领取，用户再也不重试。现在只有 prepare 正常 + setting 也说 claimed 才算已领。
+- **`captchaAccepted` 不再把「不知道」算通过**：空响应体时是 `null`，不是 `true`。
+- **令牌规范化**：`RC_ACCESS_TOKEN` 手填成 `Bearer ey...` / 带引号 / 带 `\r\n` 都能用。
+- **运行时自检**：没有内置 `WebSocket`（Node < 22）时直接说「需要 Node 22+」，不再抛
+  `WebSocket is not defined`；脚本异常也输出 JSON，宿主侧不再显示成「脚本失败」。
+- 清扫阈值 15 分钟 → 5 分钟（脚本自身 180 s 封顶）。
+- 测试 107 → **119**（AK12–AK16、AR1–AR7）。

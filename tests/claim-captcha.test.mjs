@@ -10,7 +10,7 @@ import { tmpdir } from "node:os"
 import { join, dirname } from "node:path"
 import { fileURLToPath } from "node:url"
 
-import { trajectory, claim, sweepStaleProfiles } from "../scripts/claim-captcha.mjs"
+import { trajectory, claim, sweepStaleProfiles, normalizeToken, assertRuntime } from "../scripts/claim-captcha.mjs"
 import { leaksOf, LOCAL_PATH } from "../scripts/check.mjs"
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..")
@@ -159,6 +159,66 @@ test("AK11 残留 profile 自动清扫（超时被 kill 时 finally 不跑，别
     assert.equal(existsSync(freshDir), true, "刚建的 profile 绝不能被删")
   } finally {
     for (const d of [oldDir, freshDir]) { try { rmSync(d, { recursive: true, force: true }) } catch {} }
+  }
+})
+
+test("AK12 normalizeToken：手填成 Bearer/带引号/带换行也能用", () => {
+  assert.equal(normalizeToken("  Bearer eyJhbGciOi  "), "eyJhbGciOi")
+  assert.equal(normalizeToken('"eyJhbGciOi"'), "eyJhbGciOi")
+  assert.equal(normalizeToken("'eyJhbGciOi'"), "eyJhbGciOi")
+  assert.equal(normalizeToken("eyJhbGciOi\r\n"), "eyJhbGciOi")
+  assert.equal(normalizeToken("ey\tJhb Gci"), "eyJhb Gci", "只去控制字符，空格原样保留")
+  assert.equal(normalizeToken(null), "")
+})
+
+test("AK13 claim：prepare 失败（429）不许假报「今日已领取」", async () => {
+  const s = stubFetch((path) => {
+    if (path.endsWith("/prepare")) return { status: 429, body: { code: 1000030, message: "too many requests" } }
+    return SETTING_CLAIMED
+  })
+  try {
+    const out = await claim("tkn", "p")
+    assert.equal(out.ok, false, "限流不是成功")
+    assert.equal(out.claimed, false, "限流更不能说成已领取")
+    assert.equal(out.error?.at, "prepare")
+    assert.equal(out.error.status, 429)
+    assert.equal(s.calls.some((c) => c.path.endsWith("/daily-claim")), false)
+  } finally { s.restore() }
+})
+
+test("AK14 claim：拿不到响应体时 captchaAccepted 是 null（不知道 ≠ 通过）", async () => {
+  const s = stubFetch((path) => {
+    if (path.endsWith("/prepare")) return PREPARE_OK
+    return { status: 502, body: null }
+  })
+  try {
+    const out = await claim("tkn", "p")
+    assert.equal(out.captchaAccepted, null)
+    assert.equal(out.ok, false)
+  } finally { s.restore() }
+})
+
+test("AK15 assertRuntime：没有内置 WebSocket 时报「需要 Node 22+」而不是 TypeError", () => {
+  assert.doesNotThrow(() => assertRuntime())
+  const saved = globalThis.WebSocket
+  try {
+    delete globalThis.WebSocket
+    assert.throws(() => assertRuntime(), /Node 22\+/)
+  } finally { globalThis.WebSocket = saved }
+})
+
+test("AK16 sweepStaleProfiles：默认阈值也清十分钟前的目录，新的绝不动", () => {
+  const base = tmpdir()
+  const tenMin = mkdtempSync(join(base, "rc-claim-profile-"))
+  const fresh = mkdtempSync(join(base, "rc-claim-profile-"))
+  try {
+    const past = new Date(Date.now() - 10 * 60_000)
+    utimesSync(tenMin, past, past)
+    sweepStaleProfiles()
+    assert.equal(existsSync(tenMin), false, "默认阈值应清掉十分钟前的目录")
+    assert.equal(existsSync(fresh), true)
+  } finally {
+    for (const d of [tenMin, fresh]) { try { rmSync(d, { recursive: true, force: true }) } catch {} }
   }
 })
 

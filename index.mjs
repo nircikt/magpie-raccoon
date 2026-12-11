@@ -1515,9 +1515,10 @@ function isCheckinGrantBill(item, today) {
 // ---- 每日积分改为手动领取（上游 0.1.27 / plugins #2211、#2290）-------------
 // 2026-12-09 起小浣熊不再自动发每日积分：要在客户端或网页版点「领取积分」
 // 并过阿里云验证码。fork 原来无视 setting_info 的 daily_point_claim，直接
-// 报「今日已签到」——是假签到（审计 BUG-I）。插件不代过验证码，只提示 +
-// 在用量卡片上给一个打开网页版的按钮，让用户自己领。
-// 第十二轮实测（2026-12-11，真号）：每日领取在服务端就是强验证的——
+// 报「今日已签到」——是假签到（审计 BUG-I）。
+// 第十三轮起验证码由插件自动过（scripts/claim-captcha.mjs），失败才降级成
+// 「提示 + 用量卡片上的打开网页版按钮」。
+// 第十二轮实测（2026-12-11，真号）：每日领取在服务端强校验租户令牌，但不校验操作者是谁——
 //   prepare → 200 {claim_token, points:300}
 //   claim 只带 claim_token / captcha_param:"" → 400 100000
 //   claim 带 captcha_param:"dummy"            → 400 1000201 captcha_invalid「验证失败，请重新验证」
@@ -1537,17 +1538,74 @@ function claimRuntimeNode() {
   return /node(\.exe)?$/i.test(exe) ? exe : "node"
 }
 
+// 从混合输出里取最后一个完整 JSON 对象。
+// 第十三轮实测：脚本的日志行里也会出现 "{"（例如打印对象摘要），原来的
+// /\{[\s\S]*\}\s*$/ 会从**第一个** { 贪婪匹到末尾，整段 JSON.parse 失败 →
+// detail=null → 明明领到了却报「脚本失败」。改成从尾部做括号配平。
+function lastJsonObject(text) {
+  const s = String(text || "")
+  for (let end = s.lastIndexOf("}"); end >= 0; end = s.lastIndexOf("}", end - 1)) {
+    let depth = 0
+    let inStr = false
+    let esc = false
+    let start = -1
+    for (let i = end; i >= 0; i--) {
+      const ch = s[i]
+      if (inStr) {
+        if (esc) esc = false
+        else if (ch === "\\") esc = true
+        else if (ch === '"') inStr = false
+        continue
+      }
+      if (ch === '"') { inStr = true; continue }
+      if (ch === "}") depth++
+      else if (ch === "{") { depth--; if (depth === 0) { start = i; break } }
+    }
+    if (start >= 0) { try { return JSON.parse(s.slice(start, end + 1)) } catch {} }
+  }
+  return null
+}
+
+// 超时必须杀整棵树。Windows 上 child.kill() 是 TerminateProcess，脚本里的
+// exit/SIGINT 钩子**不会**执行，屏幕外的 Chrome 就变成孤儿进程并锁住用户目录
+// （第十三轮实测：那是 0.4.3 之前 11 个残留目录的真正来源之一）。
+function killProcessTree(pid) {
+  if (!pid) return
+  try {
+    if (process.platform === "win32") {
+      spawn("taskkill", ["/PID", String(pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" }).on("error", () => {})
+    } else {
+      process.kill(pid, "SIGKILL")
+    }
+  } catch {}
+}
+
+// 同一账号的自动领取必须单飞：GUI 与 chat 是两份模块副本（陷阱 #90），
+// 并发两个 checkin 会各起一个屏幕外浏览器抢同一个挑战，白烧 40 秒还可能被风控。
+const autoClaimState = (globalThis.__magpieRaccoonAutoClaim ??= { inflight: new Map() })
+
 /** 跑一次自动领取。返回 {ok, detail, reason}；任何异常都收敛成失败，不抛。 */
-async function autoClaimDaily(token, timeoutMs = Number(process.env.RACCOON_CLAIM_TIMEOUT_MS) || 240000) {
+async function autoClaimDaily(token, timeoutMs = Number(process.env.RACCOON_CLAIM_TIMEOUT_MS) || 240000, deps = {}) {
   if (process.env.RACCOON_AUTO_CLAIM === "0") return { ok: false, skipped: "RACCOON_AUTO_CLAIM=0" }
   // 测试进程里绝不真起浏览器：node --test 的孩子会带 NODE_TEST_CONTEXT
   if (process.env.NODE_TEST_CONTEXT && process.env.RACCOON_AUTO_CLAIM !== "1") return { ok: false, skipped: "测试环境" }
   if (!token) return { ok: false, skipped: "没有可用令牌" }
   if (!existsSync(CLAIM_SCRIPT)) return { ok: false, skipped: "领取脚本未随包发布" }
+  const key = String(token).slice(-24)
+  const running = autoClaimState.inflight.get(key)
+  if (running) return await running
+  const p = runAutoClaim(token, timeoutMs, deps).finally(() => autoClaimState.inflight.delete(key))
+  autoClaimState.inflight.set(key, p)
+  return await p
+}
+
+async function runAutoClaim(token, timeoutMs, deps) {
+  const spawnImpl = deps.spawn || spawn
+  const killImpl = deps.killTree || killProcessTree
   return await new Promise((resolve) => {
     let child
     try {
-      child = spawn(claimRuntimeNode(), [CLAIM_SCRIPT], {
+      child = spawnImpl(claimRuntimeNode(), [CLAIM_SCRIPT], {
         env: { ...process.env, RC_ACCESS_TOKEN: token },
         stdio: ["ignore", "pipe", "pipe"],
         windowsHide: true,
@@ -1561,16 +1619,18 @@ async function autoClaimDaily(token, timeoutMs = Number(process.env.RACCOON_CLAI
     let timer = null
     const done = (v) => { if (!settled) { settled = true; if (timer) clearTimeout(timer); resolve(v) } }
     timer = setTimeout(() => {
-      try { child.kill() } catch {}
-      done({ ok: false, reason: `超时 ${Math.round(timeoutMs / 1000)}s` })
+      killImpl(child?.pid)
+      // 万一脚本在被杀前已经把结果打出来了，别把成功当失败
+      const detail = lastJsonObject(out)
+      done(detail
+        ? { ok: !!detail.ok, code: 0, detail, reason: `超时 ${Math.round(timeoutMs / 1000)}s（但已拿到结果）` }
+        : { ok: false, reason: `超时 ${Math.round(timeoutMs / 1000)}s` })
     }, timeoutMs)
     child.stdout?.on("data", (d) => { out += d })
     child.stderr?.on("data", (d) => { out += d })
     child.on("error", (e) => done({ ok: false, reason: String(e?.message || e) }))
     child.on("close", (code) => {
-      let detail = null
-      const m = out.match(/\{[\s\S]*\}\s*$/)
-      if (m) { try { detail = JSON.parse(m[0]) } catch {} }
+      const detail = lastJsonObject(out)
       const c = detail?.claim?.claim
       const reason = detail?.reason || (c ? `${c.biz || c.code}：${c.details || c.message || ""}` : "") || (code === 0 ? "" : "脚本失败")
       done({ ok: code === 0 && !!detail?.ok, code, detail, reason })
@@ -1669,8 +1729,9 @@ async function performCheckIn(a, save) {
     beforeKeys = new Set((await grantBillsToday(token, today)).map(billKey))
   } catch {}
 
-  // setting_info 的 daily_point_claim 决定今日积分要不要人工领取
-  // （2026-12-09 起厂商改为手动 + 验证码）。插件不代过验证码。
+  // setting_info 的 daily_point_claim 决定今日积分要不要领取
+  // （2026-12-09 起厂商改为手动 + 验证码；验证码由 scripts/claim-captcha.mjs 自动过，
+  //  失败才降级成人工提示——见下面 autoClaim）。
   let claim = ""
   let claimPoints = 0
   try {
@@ -2526,6 +2587,7 @@ export const _internal = {
   dailyClaimOf,
   dailyClaimInfo,
   autoClaimDaily,
+  lastJsonObject,
   claimHint,
   claimWaitsToday,
   setClaimWait,

@@ -25,7 +25,9 @@
 | 5 | 17:08 | 装机 0.4.0（链接路径直跑） | `CertifyId: JufG1u20FJ` | ✅ 验证通过 | 280 字节 |
 | 6 | 17:11 | 装机 0.4.0 经 `autoClaimDaily` | — | ✅ 验证通过（37.2 s） | 280 字节 |
 | 7 | 17:14 | 装机 0.4.1（链接路径，BUG #200 修复后） | `CertifyId: 94utx1G1oT` | ✅ 验证通过 | 280 字节 |
-| 8 | 17:2x | 0.4.3 前身，加看门狗后 | `CertifyId: sscQyctkBE` | ✅ 验证通过（41.7 s） | 280 字节 |
+| 8 | 17:24 | 0.4.3 前身，加看门狗后 | `CertifyId: sscQyctkBE` | ✅ 验证通过（41.7 s） | 280 字节 |
+| 9 | 17:34 | 装机 0.4.3（链接路径） | `CertifyId: wmhfE356d3` | ✅ 验证通过（38.1 s） | 280 字节 |
+| 10 | 17:41 | 0.4.4 前身 `--dry`（预检不短路 dry） | `CertifyId: Vc4pYccDCV` | ✅ 验证通过（44 s） | 280 字节 |
 
 服务端接受度（同一份 `claim_token`，只换参数）：
 
@@ -158,3 +160,15 @@ RC_ACCESS_TOKEN=... node scripts/claim-captcha.mjs       # 免读 plugin-auth.js
 | [B00H0O/Aliyun-Solver](https://github.com/B00H0O/Aliyun-Solver) | Playwright 真 Chromium 跑官方 SDK 拿令牌的工程化写法 |
 | [vsmutok/FuckCaptcha · aliyun.md](https://github.com/vsmutok/FuckCaptcha/blob/main/docs/captchas/aliyun.md) | 令牌结构 V2/V3 之别、`T001` 通过 / `F001` 风控 |
 | [clawpaw-beep/captcha-solver](https://github.com/clawpaw-beep/captcha-solver) | 「位置对≠能过」：合成事件 `isTrusted=false` 会被拒，必须 CDP 真实输入 |
+
+## 9. 令牌预检（0.4.4）
+
+每次自动领取前先打一次 `setting_info`：
+
+| 情况 | 行为 | 实测耗时 |
+|---|---|---|
+| `daily_point_claim.status === "claimed"` | 直接返回「今日已领取」，**不起浏览器** | **0.2 s**（此前要 38 s） |
+| 401 / 403 | 直接失败「令牌不可用」，不起浏览器 | < 0.5 s |
+| `claimable` | 走完整流程：起浏览器 → 过滑块 → 提交 | 38–44 s |
+
+`--dry` 不做预检，专门用来单独验证滑块链路。

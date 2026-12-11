@@ -44,9 +44,19 @@ const log = (...a) => console.log("[claim]", ...a)
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
 // ---------- access token ----------
+// 第十三轮：环境变量常被人手填成 `Bearer ey...`、带引号、或从 PowerShell 管道带进 \r\n，
+// 直接拼进 Authorization 头就是 401（而且要先白烧 40 秒起浏览器才发现）。这里先规范化。
+function normalizeToken(raw) {
+  let t = String(raw ?? "").trim()
+  if ((t.startsWith('"') && t.endsWith('"')) || (t.startsWith("'") && t.endsWith("'"))) t = t.slice(1, -1).trim()
+  if (/^bearer\s+/i.test(t)) t = t.replace(/^bearer\s+/i, "").trim()
+  return t.replace(/[\r\n\t]+/g, "")
+}
+
 function accessToken() {
-  if (process.env.RC_ACCESS_TOKEN) return process.env.RC_ACCESS_TOKEN
-  const file = join(process.env.USERPROFILE || process.env.HOME || "", ".config/magpie/plugin-auth.json")
+  if (process.env.RC_ACCESS_TOKEN) return normalizeToken(process.env.RC_ACCESS_TOKEN)
+  const home = process.env.USERPROFILE || process.env.HOME || ""
+  const file = join(home, ".config/magpie/plugin-auth.json")
   const all = JSON.parse(readFileSync(file, "utf8"))
   const pick = (v) => {
     if (!v || typeof v !== "object") return null
@@ -56,7 +66,7 @@ function accessToken() {
   }
   const a = pick(all.raccoon ?? all)
   if (!a?.access) throw new Error("找不到 raccoon 的 access token")
-  return a.access
+  return normalizeToken(a.access)
 }
 
 // ---------- 浏览器 ----------
@@ -79,7 +89,8 @@ const freePort = () => new Promise((res, rej) => {
 })
 
 // 被 kill / 超时 / 断电时 finally 不会执行，临时 profile 会留在 %TMP%。
-// 每 11 次失败就攒出上百 MB，所以：开跑前扫掉一小时前的旧 profile，并挂一个 exit 兜底。
+// 每 11 次失败就攒出上百 MB，所以：开跑前扫掉五分钟前的旧 profile，并挂一个 exit 兜底。
+// （五分钟而不是一小时：脚本自身 180 s 封顶，宿主杀树后残留的目录很快就该被清掉。）
 function waitExit(proc, ms = 5000) {
   return new Promise((res) => {
     if (!proc || proc.exitCode !== null) return res(true)
@@ -116,7 +127,7 @@ async function removeProfile(dir, tries = 16, delayMs = 350) {
   return false
 }
 
-function sweepStaleProfiles(maxAgeMs = 900_000) {
+function sweepStaleProfiles(maxAgeMs = 300_000) {
   const base = tmpdir()
   let names = []
   try { names = readdirSync(base) } catch { return 0 }
@@ -327,6 +338,23 @@ async function solveSlider(cdp, { seed = Date.now() } = {}) {
 }
 
 // ---------- 领取 ----------
+// 提交前先验令牌：令牌失效时整条链路要白烧 40 秒起浏览器 + 过滑块，最后才 401。
+// 一次 setting_info 就能提前判定（顺手还能知道今天到底能不能领）。
+async function precheck(token) {
+  const r = await fetch(`${ORIGIN}/api/web/office/v3/setting_info`, {
+    headers: {
+      "X-Raccoon-Language": "zh",
+      Authorization: `Bearer ${token}`,
+      "User-Agent": UA,
+      Origin: ORIGIN,
+      Referer: `${ORIGIN}/work/home`,
+    },
+  })
+  const body = await r.json().catch(() => null)
+  const daily = body?.data?.daily_point_claim ?? null
+  return { status: r.status, code: body?.code, biz: body?.biz_code, message: body?.message, daily }
+}
+
 async function claim(token, captchaParam, { dry = false } = {}) {
   const H = {
     "Content-Type": "application/json",
@@ -348,22 +376,57 @@ async function claim(token, captchaParam, { dry = false } = {}) {
     dailyClaim: setting?.data?.daily_point_claim ?? null,
   }
   const claimToken = prep.body?.data?.claim_token
-  if (!claimToken) { out.claimed = true; out.skip = "厂商没发 claim_token（今日已领或不可领）"; return out }
+  if (!claimToken) {
+    // 第十三轮：prepare 失败（429/500/令牌过期）也会没有 claim_token，原来一律写成
+    // 「今日已领或不可领」——把限流说成已领取，用户就再也不会重试。只有 prepare 正常
+    // 返回、且 setting_info 也说 claimed，才算真已领。
+    if (prep.status !== 200) {
+      out.error = { at: "prepare", status: prep.status, code: prep.body?.code, biz: prep.body?.biz_code, message: prep.body?.message }
+      out.claimed = false
+      out.ok = false
+      return out
+    }
+    out.claimed = setting?.data?.daily_point_claim?.status === "claimed"
+    out.skip = out.claimed ? "厂商没发 claim_token（今日已领）" : "厂商没发 claim_token（今日不可领）"
+    out.ok = out.claimed
+    return out
+  }
   if (dry) { out.dryRun = true; out.skip = "只测滑块，不提交"; return out }
   const c = await post("/api/web/points/v2/daily-claim", { claim_token: claimToken, captcha_param: captchaParam })
   out.claim = { status: c.status, code: c.body?.code, biz: c.body?.biz_code, message: c.body?.message, details: c.body?.details, available: c.body?.data?.available_points }
   // 1000204 = 今天已经领过了：验证码一样被接受，属于「无事可做」，不是失败
   out.claimed = c.body?.code === 1000204 || c.body?.biz_code === "POINTS_DAILY_CLAIM_ALREADY_CLAIMED"
   out.ok = (c.status === 200 && c.body?.code === 0) || out.claimed
-  out.captchaAccepted = c.body?.code !== 1000201 && c.body?.biz_code !== "POINTS_DAILY_CLAIM_CAPTCHA_INVALID"
+  // 只有拿到明确业务码才敢下结论；502/网关空体这类「不知道」必须是 null，不能算通过
+  const captchaBad = c.body?.code === 1000201 || c.body?.biz_code === "POINTS_DAILY_CLAIM_CAPTCHA_INVALID"
+  out.captchaAccepted = !c.body ? null : !captchaBad
   return out
 }
 
 // ---------- main ----------
+// 需要 Node 22+ 的内置 WebSocket；没有就直说，别让运行到一半抛
+// "WebSocket is not defined" 这种让人无从下手的错误。
+function assertRuntime() {
+  if (typeof WebSocket !== "function") {
+    throw new Error(`需要 Node 22+（内置 WebSocket），当前是 ${process.version}；可用 RACCOON_NODE 指定较新的 node`)
+  }
+}
+
 async function main() {
+  assertRuntime()
   const dry = !!arg("dry", false)
   const attach = arg("attach", null)
   const token = accessToken()
+  // 令牌失效/被限流时先停手：否则要白起一个浏览器、白过一遍滑块，最后才 401
+  if (!dry) {
+    const pc = await precheck(token)
+    if (pc.status === 401 || pc.status === 403) {
+      return { ok: false, reason: `令牌不可用（HTTP ${pc.status}），跳过自动领取`, precheck: pc }
+    }
+    if (pc.daily && pc.daily.status === "claimed") {
+      return { ok: true, reason: "今日已领取，无需再过验证码", precheck: pc, claim: { claimed: true, skip: "今日已领取" } }
+    }
+  }
   let browser = null
   let httpBase = attach ? `http://${attach}` : null
   if (!httpBase) {
@@ -425,6 +488,10 @@ if (isMain) {
   }, totalMs)
   main()
     .then((r) => { console.log(JSON.stringify(r, null, 2)); process.exit(r.ok ? 0 : 1) })
-    .catch((e) => { console.error("FAILED:", e.message); process.exit(1) })
+    .catch((e) => {
+      // 也要打成 JSON：宿主只认尾部 JSON，纯 stderr 的 "FAILED: ..." 会被显示成「脚本失败」
+      console.log(JSON.stringify({ ok: false, reason: String(e?.message || e) }, null, 2))
+      process.exit(1)
+    })
 }
-export { solveSlider, claim, trajectory, sweepStaleProfiles }
+export { solveSlider, claim, trajectory, sweepStaleProfiles, normalizeToken, precheck, assertRuntime }
