@@ -242,3 +242,16 @@ fork of `magpie-community/plugins` `packages/raccoon`（@magpie-community/openco
 - **新增 10 条离线回归** `tests/claim-captcha.test.mjs`：轨迹形状（单调 / 静止帧 / 加速段快于犹豫段 / 甩鞭）、
   领取返回码语义（`1000204` 算成功、`1000201` 算失败、没 `claim_token` 不提交、`--dry` 不提交）、
   发布清单与泄漏门。
+
+## 0.4.1 — 入口判定按真身比对（装机后直跑静默退出）
+
+- **修 BUG #200**：`scripts/claim-captcha.mjs` 的「是否被直接执行」判定用
+  `pathToFileURL(argv[1]).href === import.meta.url` 比较。magpie 装在
+  `~/.config/magpie/plugins/node_modules/` 下的包路径是链接，用户拿链接路径直跑时
+  `argv[1]` 是链接、`import.meta.url` 是真身 → 判定为假 → **静默 exit 0、零输出**，
+  看起来像「脚本什么都没干」。改为 `realpathSync` 双向归一后比较。
+- 影响面：只影响「用链接路径直接调脚本」；插件内部 spawn 用的是 `import.meta.url` 推导路径，
+  一直是真身，所以 `autoClaimDaily` 此前能跑。
+- 装机实测（0.4.1 前身代码 + 该修复）：从 `~/.config/magpie/plugins/node_modules/@magpie-community/opencode-raccoon-auth`
+  直跑 `--dry` → `slider.ok=true`、`paramLen=280`、`CertifyId: JufG1u20FJ`；
+  经 `autoClaimDaily` → `ok=true`，37.2 s。

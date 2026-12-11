@@ -22,11 +22,12 @@
 //   RC_ACCESS_TOKEN=... node scripts/claim-captcha.mjs       # 免读 plugin-auth.json
 
 import { spawn } from "node:child_process"
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs"
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { createServer } from "node:net"
 import { pathToFileURL } from "node:url"
+import { fileURLToPath } from "node:url"
 
 const ORIGIN = "https://xiaohuanxiong.com"
 const SCENE_ID = "1pkmy0x3"
@@ -326,10 +327,14 @@ async function main() {
   }
 }
 
-// 入口判定：只有「被直接执行」才跑 main；被 import 时（测试）保持安静
+// 入口判定：只有「被直接执行」才跑 main；被 import 时（测试）保持安静。
+// 必须按 realpath 比：magpie 的 plugins/node_modules 下是链接，argv[1] 是链接路径而
+// import.meta.url 是真身路径，直接字符串比会判成「不是入口」→ 静默 exit 0（BUG #200）。
 const isMain = (() => {
   if (!process.argv[1]) return false
-  try { return pathToFileURL(process.argv[1]).href === import.meta.url } catch { return false }
+  try {
+    return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))
+  } catch { return false }
 })()
 if (isMain) {
   main()
