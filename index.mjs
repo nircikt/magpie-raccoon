@@ -1499,6 +1499,15 @@ async function cachedQueryUsage(token, account) {
   }
 }
 
+// 领到积分后把额度缓存清掉（第十五轮）：cachedQueryUsage 的成功结果是 60s TTL，
+// 不清的话「刚签到 +300」之后 GUI 仍然显示旧额度，用户看到的就是「签到没生效」
+//（plugins #1030 那类「花费用量又变 0」的反面）。两个键都清：账号键 + token 指纹键。
+function dropUsageCache(a) {
+  const key = usageAccount(a)
+  if (key) usageCache.delete(key)
+  usageCache.delete("tok:" + String(a?.access ?? "").slice(-24))
+}
+
 function billKey(item) {
   return String(item?.bill_id || item?.biz_id || `${item?.created_at ?? ""}:${item?.points ?? 0}:${item?.event_name ?? ""}`)
 }
@@ -2544,14 +2553,20 @@ export const RaccoonAuthPlugin = async ({ client, magpie } = {}) => {
         if (auth?.type !== "oauth" || !(auth.access || auth.source === "desktop")) {
           return { outcome: "failed", message: "not signed in" }
         }
+        // 领到分就要让下一次 usage 读到新额度（不然 60s 内还是旧数字）
+        const settle = (r) => {
+          if (r && (r.outcome === "claimed" || r.outcome === "done")) dropUsageCache(a)
+          return r
+        }
+        let a = null
         try {
-          let { a } = await currentAuth(client, auth)
+          ;({ a } = await currentAuth(client, auth))
           try {
-            return await performCheckIn(a, saveAuth)
+            return settle(await performCheckIn(a, saveAuth))
           } catch (e) {
             if (e?.status === 401 && a.refresh && a.source !== "desktop") {
               ;({ a } = await currentAuth(client, a, true))
-              return await performCheckIn(a, saveAuth)
+              return settle(await performCheckIn(a, saveAuth))
             }
             throw e
           }
@@ -2622,6 +2637,7 @@ export const _internal = {
   normalizeEnvelope,
   cachedQueryUsage,
   usageCache,
+  dropUsageCache,
   dailyClaimOf,
   dailyClaimInfo,
   autoClaimDaily,

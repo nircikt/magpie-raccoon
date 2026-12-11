@@ -315,3 +315,42 @@ fork of `magpie-community/plugins` `packages/raccoon`（@magpie-community/openco
   现在打 `{"ok":false,"reason":"总超时（180s）"}` 并 exit 2（实测 `RC_CLAIM_TOTAL_MS=1` → exit=2）。
 - **precheck 认 enabled=false**：活动关闭时直接返回，不再为一个不可能的 claimable 起浏览器。
 - 测试 119 → **127**（AK16 改为「防互删」语义、AK17–AK20、AR8–AR11）。
+
+## 0.4.6 — 兼容层不偷换域名、二进制不被解码、签到后额度立刻刷新
+
+第十五轮全面自检。这一轮扫的是**非 chat 主链路**：OpenCode 2.x 兼容层（`opencode2.mjs`）、
+解限流分类表、请求体瘦身阈值、额度缓存失效。
+
+### 修（6 处）
+
+1. **base URL 只在路径边界上替换**（`wrapFetch`）
+   `url.startsWith(from)` 会把 `https://api.x.com/v1` 当成 `https://api.x.com/v10/chat` 的前缀，
+   也会把 `https://api.x.com` 当成 `https://api.x.com.evil.com/x` 的前缀——请求被改发到
+   **别人的域名**或**错的路径**。改成 `url === base || url.startsWith(base + "/" | "?")`。
+2. **二进制 body 不再被当文本解码**（`wrapFetch`）
+   `await req.text()` 把图片/multipart 的字节按 UTF-8 解码再发出去，字节已经变了（`0xff` →
+   U+FFFD）。改成 `await req.arrayBuffer()` 原样搬运。
+3. **loader 失败不再毒化整批并发请求**（`loaderOptions`）
+   `auth.loader` 抛错时原来只有 `p.catch` 在微任务里清缓存，同批并发请求复用同一个已 reject
+   的 promise → 一次抖动让这一批全 500。现在 `await` 处也清，下一次真正重试。
+4. **529 归一为瞬态**（`classifyTransient`）
+   Cloudflare「origin overloaded」和 503 同类，值得退避重试；524 仍然永不重试（双倍计费）。
+5. **`slimChatBody` 的 minBytes 按真实字节算**（`src/body-slim.mjs`）
+   原来用 `String.length`（UTF-16 码元）比 1024：中文 1 字 3 字节，一条 400 字中文请求
+   1200 字节却被挡在快路径外，瘦身从不生效。改用 `Buffer.byteLength(s, "utf8")`。
+6. **领到积分后额度缓存失效**（`dropUsageCache`）
+   `cachedQueryUsage` 成功结果有 60s TTL；签到 +300 之后不清缓存，GUI 60 秒内仍显示旧额度，
+   用户看到的就是「签到没生效」。`checkin` 的 `claimed` / `done` 两条路径都会清该账号的两个键
+   （账号键 + token 指纹键），别的账号缓存不动。
+
+### 实测
+
+- 单测：134/134（新增 AR15-1…AR15-6；其中 4 条在 0.4.5 代码上实测为红，见下）
+- 旧代码对照（`git archive HEAD` 到临时目录跑同一份测试）：**1 过 4 红**
+  - AR15-1 红 → 旧实现把 `/v10/chat` 改成 `/api/chat`
+  - AR15-2 红 → 旧实现把二进制 body 变成 `ArrayBuffer` 之外的替换字符
+  - AR15-4 红 → 旧实现 529 不算瞬态
+  - AR15-5 红 → 旧实现中文请求永不瘦身
+- 真机（网关 `http://127.0.0.1:3425/v1`，`raccoon/sn-glm-5-3-flash`）：
+  流式 200 / 13 帧 / 12 data 帧 / `[DONE]` 1 个 / model 改写正确 / 4256ms；
+  非流式 200 / content「收到」/ 2703ms

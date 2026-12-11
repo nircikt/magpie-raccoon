@@ -116,7 +116,8 @@ export function breakerReset(accountKey) {
 export function classifyTransient(status) {
   const s = Number(status)
   if (s === 429) return { transient: true, reason: "rate_limited" }
-  if (s === 500 || s === 502 || s === 503 || s === 504) return { transient: true, reason: "upstream_busy" }
+  // 529 是 Cloudflare「origin overloaded」：和 503 同类，等一会儿就好（第十五轮补）
+  if (s === 500 || s === 502 || s === 503 || s === 504 || s === 529) return { transient: true, reason: "upstream_busy" }
   return { transient: false, reason: "" }
 }
 

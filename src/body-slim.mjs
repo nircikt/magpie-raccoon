@@ -29,6 +29,8 @@ function messageKey(message) {
   return canonical(message)
 }
 
+const byteLengthOf = (s) => (typeof Buffer !== "undefined" ? Buffer.byteLength(s, "utf8") : new TextEncoder().encode(s).length)
+
 /** 纯函数：折叠可证明重复的消息。返回新数组或原数组（引用相等 = 没改动）。 */
 export function dedupeMessages(messages) {
   if (!Array.isArray(messages) || messages.length < 2) return messages
@@ -67,7 +69,10 @@ export function dedupeMessages(messages) {
  */
 export function slimChatBody(bodyText, { minBytes = 1024 } = {}) {
   if (typeof bodyText !== "string" || !bodyText) return null
-  if (bodyText.length < minBytes) return null
+  // 第十五轮：minBytes 名字是字节，原来用 String.length（UTF-16 码元）判断——
+  // 中文 1 字 = 3 字节，一条 400 字的中文请求 1200 字节却被 1024「字符」挡在
+  // 快路径外，瘦身永远不生效。按真实 UTF-8 字节算。
+  if (byteLengthOf(bodyText) < minBytes) return null
 
   let body
   try {

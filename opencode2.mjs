@@ -226,6 +226,10 @@ export function modelOf(providerID, provider, key, m) {
 
 const urlOf = (input) => (typeof input === "string" ? input : input instanceof URL ? input.href : input?.url ?? String(input))
 
+// base 只在路径边界上算前缀：`https://api.x.com` 是 `https://api.x.com.evil.com/x`
+// 的字符串前缀，直接 startsWith 会把请求改发到别人的域名（第十五轮）。
+const atBoundary = (url, base) => url === base || url.startsWith(base + "/") || url.startsWith(base + "?")
+
 // wrapFetch sends a request the SDK made from the provider's settings the
 // way 1.x would have sent it with the loader's options: the loader's base
 // URL in place of the configured one, the account's key in place of the
@@ -236,7 +240,7 @@ export function wrapFetch(next, base, options) {
     let url = urlOf(input)
     const from = String(base ?? "").replace(/\/+$/, "")
     const to = o.baseURL ? String(o.baseURL).replace(/\/+$/, "") : ""
-    if (from && to && from !== to && url.startsWith(from)) url = to + url.slice(from.length)
+    if (from && to && from !== to && atBoundary(url, from)) url = to + url.slice(from.length)
     const req = input instanceof Request ? input : null
     const headers = new Headers(init.headers ?? req?.headers ?? undefined)
     for (const [k, v] of [...headers.entries()]) {
@@ -252,7 +256,9 @@ export function wrapFetch(next, base, options) {
     const method = init.method ?? req?.method
     const signal = init.signal ?? req?.signal
     if (req && init.body === undefined) {
-      const body = method === "GET" || method === "HEAD" ? undefined : await req.text()
+      // 第十五轮：原来用 req.text()，二进制（图片/multipart 上传）会被当 UTF-8
+      // 解码成替换字符再发出去，字节已经变了。arrayBuffer 原样搬运。
+      const body = method === "GET" || method === "HEAD" ? undefined : await req.arrayBuffer()
       return send(url, { ...init, method, headers, body, signal })
     }
     return send(url, { ...init, method, headers, signal })
@@ -433,7 +439,16 @@ async function setupPlugin(ctx, fn, live) {
         if (loaded?.fp === fp) loaded = null
       })
     }
-    const o = await loaded.p
+    const pending = loaded
+    let o
+    try {
+      o = await pending.p
+    } catch (e) {
+      // 第十五轮：loader 抛错时，原来只有 p.catch 在微任务里清缓存，并发请求
+      // 会拿到同一个已 reject 的 promise → 一次抖动让这一批请求全 500。
+      if (loaded?.fp === pending.fp) loaded = null
+      throw e
+    }
     const key = typeof o.apiKey === "string" && o.apiKey ? o.apiKey : a.type === "api" ? a.key : undefined
     return { baseURL: o.baseURL, key, headers: o.headers, fetch: o.fetch }
   }

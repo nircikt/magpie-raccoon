@@ -132,7 +132,9 @@ test("AB5：wrapFetch 合并 method/signal——Request+init.body 不再丢 meth
   const req2 = new Request("https://x.invalid/v1/chat/completions", { method: "POST", body: '{"orig":2}' })
   await wrapped(req2, {})
   assert.equal(seen[1].init.method, "POST")
-  assert.equal(seen[1].init.body, '{"orig":2}')
+  // 第十五轮改成 arrayBuffer：二进制上传逐字节透传，这里按字节比对（原来直接比字符串）
+  const readBody = async (b) => (typeof b === "string" ? b : new TextDecoder().decode(b instanceof ArrayBuffer ? new Uint8Array(b) : b))
+  assert.equal(await readBody(seen[1].init.body), '{"orig":2}')
   assert.equal(seen[1].init.signal, req2.signal)
   // ③ init.method 显式覆盖优先
   const req3 = new Request("https://x.invalid/v1/chat/completions", { method: "POST", body: "{}" })
