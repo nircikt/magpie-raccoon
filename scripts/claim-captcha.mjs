@@ -21,10 +21,10 @@
 //   node scripts/claim-captcha.mjs --attach=127.0.0.1:9222   # 复用一个已开调试端口的 Chrome
 //   RC_ACCESS_TOKEN=... node scripts/claim-captcha.mjs       # 免读 plugin-auth.json
 
-import { spawn } from "node:child_process"
+import { spawn, spawnSync } from "node:child_process"
 import { existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { basename, join } from "node:path"
 import { createServer } from "node:net"
 import { pathToFileURL } from "node:url"
 import { fileURLToPath } from "node:url"
@@ -80,7 +80,43 @@ const freePort = () => new Promise((res, rej) => {
 
 // 被 kill / 超时 / 断电时 finally 不会执行，临时 profile 会留在 %TMP%。
 // 每 11 次失败就攒出上百 MB，所以：开跑前扫掉一小时前的旧 profile，并挂一个 exit 兜底。
-function sweepStaleProfiles(maxAgeMs = 3600_000) {
+function waitExit(proc, ms = 5000) {
+  return new Promise((res) => {
+    if (!proc || proc.exitCode !== null) return res(true)
+    const t = setTimeout(() => res(false), ms)
+    proc.once("exit", () => { clearTimeout(t); res(true) })
+  })
+}
+
+// 只 kill 顶层 chrome.exe 不够：渲染/GPU 子进程仍持有 user-data-dir 里的文件
+// （实测报错 journal.baj is being used by another process），于是 rm 永远失败。
+// 必须连整棵进程树一起杀。
+async function killChromeTree(proc) {
+  if (!proc) return
+  if (proc.pid && process.platform === "win32") {
+    await new Promise((res) => {
+      try {
+        const p = spawn("taskkill", ["/PID", String(proc.pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" })
+        p.on("exit", res)
+        p.on("error", res)
+      } catch { res() }
+    })
+  }
+  try { proc.kill() } catch {}
+  await waitExit(proc)
+}
+
+// Windows 上 Chrome 刚被 kill 时 user-data-dir 还锁着，一次性 rm 会静默失败，
+// 于是每次运行都留下一个几十 MB 的目录（实测 11 个）。杀树 + 等退出 + 重试。
+async function removeProfile(dir, tries = 16, delayMs = 350) {
+  for (let i = 0; i < tries; i++) {
+    try { rmSync(dir, { recursive: true, force: true }); return true } catch {}
+    await sleep(delayMs)
+  }
+  return false
+}
+
+function sweepStaleProfiles(maxAgeMs = 900_000) {
   const base = tmpdir()
   let names = []
   try { names = readdirSync(base) } catch { return 0 }
@@ -95,8 +131,24 @@ function sweepStaleProfiles(maxAgeMs = 3600_000) {
   return n
 }
 
-function guardProfileCleanup(profile) {
-  const kill = () => { try { rmSync(profile, { recursive: true, force: true }) } catch {} }
+// 退出路径只能用同步操作：exit 钩子里 await 不会被执行。
+// 只 kill 顶层 pid 不够（Chrome 会另起真身进程），所以按 profile 路径匹配命令行再杀。
+function killSync(proc, profile) {
+  if (process.platform === "win32" && profile) {
+    const token = basename(profile)
+    const ps = `Get-CimInstance Win32_Process -Filter "Name='chrome.exe'" | Where-Object { $_.CommandLine -like '*${token}*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }`
+    try { spawnSync("powershell", ["-NoProfile", "-NonInteractive", "-Command", ps], { windowsHide: true, stdio: "ignore", timeout: 15000 }) } catch {}
+  }
+  if (proc?.pid && process.platform === "win32") {
+    try { spawnSync("taskkill", ["/PID", String(proc.pid), "/T", "/F"], { windowsHide: true, stdio: "ignore", timeout: 10000 }) } catch {}
+  }
+}
+
+function guardProfileCleanup(profile, proc) {
+  const kill = () => {
+    killSync(proc, profile)
+    try { rmSync(profile, { recursive: true, force: true }) } catch {}
+  }
   process.once("exit", kill)
   for (const sig of ["SIGINT", "SIGTERM"]) {
     try { process.once(sig, () => { kill(); process.exit(1) }) } catch {}
@@ -109,7 +161,6 @@ async function launchChrome() {
   sweepStaleProfiles()
   const port = await freePort()
   const profile = mkdtempSync(join(tmpdir(), "rc-claim-profile-"))
-  guardProfileCleanup(profile)
   // 有头（headless 会被判 F001），窗口挪到屏幕外，避免打断用户
   const proc = spawn(bin, [
     `--remote-debugging-port=${port}`,
@@ -120,6 +171,7 @@ async function launchChrome() {
     "--window-position=-2400,0", "--window-size=520,900",
     "about:blank",
   ], { stdio: "ignore", detached: false })
+  guardProfileCleanup(profile, proc)
   for (let i = 0; i < 100; i++) {
     await sleep(150)
     try {
@@ -347,9 +399,8 @@ async function main() {
   } finally {
     cdp.close()
     if (browser) {
-      try { browser.proc.kill() } catch {}
-      await sleep(300)
-      try { rmSync(browser.profile, { recursive: true, force: true }) } catch {}
+      await killChromeTree(browser.proc)
+      await removeProfile(browser.profile)
     }
   }
 }
@@ -364,6 +415,14 @@ const isMain = (() => {
   } catch { return false }
 })()
 if (isMain) {
+  // 总超时看门狗：单个 CDP 调用各有 30s 超时，但渲染进程被节流时
+  // 「60 轮 × 30s」能拖到半小时，插件侧只会在 240s 时 kill（脚本连清理都来不及）。
+  // 这里自己封顶，exit 钩子负责杀树 + 删 profile。
+  const totalMs = Number(process.env.RC_CLAIM_TOTAL_MS) || 180_000
+  setTimeout(() => {
+    console.error(`[claim] 总超时（${Math.round(totalMs / 1000)}s），中止`)
+    process.exit(2)
+  }, totalMs)
   main()
     .then((r) => { console.log(JSON.stringify(r, null, 2)); process.exit(r.ok ? 0 : 1) })
     .catch((e) => { console.error("FAILED:", e.message); process.exit(1) })

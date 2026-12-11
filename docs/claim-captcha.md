@@ -21,7 +21,11 @@
 | 1 | 16:47 | 操作者本机 Chrome（browser-use 接管） | `CertifyId: LZEuMbv7Od` | ✅ 验证通过 | 280 字节 |
 | 2 | 16:52 | 脚本自带 Chrome（全新 profile，窗口在屏幕外） | `CertifyId: 8Cf7PXcRTX` | ✅ 验证通过 | 280 字节 |
 | 3 | 16:54 | 同上 | — | ✅ 验证通过 | 280 字节 |
-| 4 | 17:0x | 经插件 `autoClaimDaily` 起脚本 | `CertifyId: kjp85IMQzL` | ✅ 验证通过 | 280 字节 |
+| 4 | 17:05 | 经插件 `autoClaimDaily` 起脚本 | `CertifyId: kjp85IMQzL` | ✅ 验证通过 | 280 字节 |
+| 5 | 17:08 | 装机 0.4.0（链接路径直跑） | `CertifyId: JufG1u20FJ` | ✅ 验证通过 | 280 字节 |
+| 6 | 17:11 | 装机 0.4.0 经 `autoClaimDaily` | — | ✅ 验证通过（37.2 s） | 280 字节 |
+| 7 | 17:14 | 装机 0.4.1（链接路径，BUG #200 修复后） | `CertifyId: 94utx1G1oT` | ✅ 验证通过 | 280 字节 |
+| 8 | 17:2x | 0.4.3 前身，加看门狗后 | `CertifyId: sscQyctkBE` | ✅ 验证通过（41.7 s） | 280 字节 |
 
 服务端接受度（同一份 `claim_token`，只换参数）：
 

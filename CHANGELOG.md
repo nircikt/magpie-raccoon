@@ -263,3 +263,15 @@ fork of `magpie-community/plugins` `packages/raccoon`（@magpie-community/openco
 - 加 `sweepStaleProfiles()`：起浏览器前先删一小时前的旧 profile；
   加 `guardProfileCleanup()`：`process.once("exit")` + SIGINT/SIGTERM 兜底删当前 profile。
 - 新增离线回归 AK11：两小时前的 profile 必须被清、刚建的绝不能被清。
+
+## 0.4.3 — profile 真能删掉了 + 总超时看门狗
+
+- **0.4.2 的清扫不够**：`proc.kill()` 只杀顶层 `chrome.exe`，Chrome 自己另起的真身进程仍持有
+  `user-data-dir`（实测报错 `journal.baj is being used by another process`），`rmSync` 永远失败，
+  于是每次运行照旧留一个目录。0.4.3 改为：`taskkill /PID /T /F` 杀整棵树 **＋** 按 profile 路径
+  匹配命令行（`Get-CimInstance Win32_Process`）杀掉所有相关 chrome，再重试 rm 16 次。
+  实测 `before=0 after=0`（修前 `before=11 after=12`）。
+- **总超时看门狗**：单个 CDP 调用虽有 30 s 超时，但渲染进程被节流时「60 轮 × 30 s」能拖到半小时，
+  插件侧只在 240 s 时 kill，脚本连清理都来不及。现在自己封顶 `RC_CLAIM_TOTAL_MS`（默认 180 s），
+  超时打 `[claim] 总超时` 并以 exit 2 退出，`exit` 钩子同步杀树 + 删 profile。
+- 实测（装机前的仓库版）：`--dry` 全程 **41.7 s**，`slider.ok=true`、`paramLen=280`、`CertifyId: sscQyctkBE`。
