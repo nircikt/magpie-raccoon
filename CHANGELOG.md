@@ -715,3 +715,40 @@ pretty-print。
   lastJsonObject('{"reason":"one \" quote"}') = null。
 - 修后：上述两例正确返回对象；stray 引号日志、多对象取最后、最后一个畸形回退
   前一个、反斜杠、嵌套全部正确（10/10 探针用例）。
+
+## 0.4.19 — queryUsage 非法厂商日期崩用量卡 / isoDateOrNull 安全格式化
+
+第二十八轮全面自检。这一轮在全库再扫（body-slim canonical/dedupeMessages、
+rewriteSseModel 流式分支、clarifyError、restrictedSaid/restrictedAnswer、
+dailyClaimInfo/claimHint/claimWaitsToday/setClaimWait、sameAccount、
+incomeBillsV2/allBills/availablePoints、cachedQueryUsage/dropUsageCache、
+queryUsage/topBalance/saveTop/savedTop 余额窗口）之外，对纯函数做大规模模糊测试：
+dedupeMessages 无损不变量（随机 + 结构化多模态 content/tool_calls/厂商扩展字段，
+8000 例 0 违反）、canonical 单射性（20000 随机 JSON 值，除 -0/0 这种 JSON 语义
+本就相等的外 0 碰撞）、rewriteSseModel（156 例畸形 SSE/JSON/CRLF/二进制/巨帧
+0 崩溃）、clarifyError（96 例 0 崩溃）。挖出 1 处真 bug。
+
+### 修（1 处）
+
+**queryUsage 的 until 用未校验的厂商日期裸调 toISOString，非法值崩整张用量卡**
+`until: new Date(expireAt).toISOString()`，expireAt = pro_expired_time ||
+subscription_expired_at。Pro 账号（proEnable=true）且 expireAt 是 truthy 但非法
+的日期串（如 "not-a-date"）或越界数值时，new Date() 得 Invalid Date，
+toISOString() 抛 Invalid time value → queryUsage 拒绝 → cachedQueryUsage 把错误
+钉 5s → 用量卡报错。其余日期点（runsOutAt/dailySoonestAt）的 ms 已经 expMs>now
+预校验，唯独 until 裸用原始值，与全库 numOf/Number.isFinite 的防御风格不一致。
+抽出纯函数 isoDateOrNull(value)：number 当 ms、纯数字串当 ms、其余 Date.parse，
+非法/空/越界一律 null（toISOString 抛也兜住），调用方省略该字段。until 两处、
+runsOutAt、dailySoonestAt 统一走它。
+
+### 实测
+
+- 单测：161 → **163**（新增 AR28-1…AR28-2），全绿；`scripts/check.mjs` CHECK PASS。
+- 旧代码对照（`git archive HEAD` 0.4.18 到临时目录跑同一份测试）：**0 过 2 红**。
+  AR28-2 是行为级红证：mock fetch 灌 pro_expired_time:"not-a-date"，旧代码
+  cachedQueryUsage 真抛 Invalid time value，新代码返回 {balance:"100 credits",
+  windows:[]} 且省略 until。
+- 复现（修前）：new Date("not-a-date").toISOString() 抛；isoDateOrNull 未导出。
+- 修后：isoDateOrNull("not-a-date"/null/""/NaN/{}/8.64e15+1)=null，
+  (0)="1970-01-01T00:00:00.000Z"，(1790000000000)/("1790000000000")/
+  ("2026-12-11T00:00:00+08:00") 正确 ISO。

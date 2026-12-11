@@ -1189,6 +1189,23 @@ function beijingTodayKey(nowMs = Date.now()) {
   return new Date(nowMs + 8 * 3600_000).toISOString().slice(0, 10)
 }
 
+// 第二十八轮：厂商日期值不可信。queryUsage 的 until 直接 new Date(pro_expired_time)
+// .toISOString()——pro_expired_time 是 truthy 但非法的日期串（或越界数值）时
+// toISOString 抛 Invalid time value，整张用量卡崩（其余日期点的 ms 已预校验，
+// 唯独 until 裸用原始值）。统一走安全格式化：非法/空/越界一律 null，调用方省略该字段。
+function isoDateOrNull(value) {
+  if (value == null || value === "") return null
+  let ms
+  if (typeof value === "number") ms = value
+  else if (typeof value === "string") {
+    const s = value.trim()
+    if (!s) return null
+    ms = /^\d+$/.test(s) ? Number(s) : Date.parse(s)
+  } else return null
+  if (!Number.isFinite(ms)) return null
+  try { return new Date(ms).toISOString() } catch { return null }
+}
+
 async function claimDesktopOnboardingGrant(token) {
   try {
     const d = await apiGetJson("/api/web/desktop/v1/login/points/grant", token, desktopHeaders(), "POST")
@@ -1385,6 +1402,7 @@ async function queryUsage(token, account = "") {
   const planType = office?.active_plan?.type || office?.plan_type || ""
   const plan = !entitlement ? undefined : proEnable ? (planType && planType !== "none" ? planType : "Pro") : "Free"
   const expireAt = office?.pro_expired_time || office?.active_plan?.subscription_expired_at || null
+  const untilIso = proEnable && expireAt ? isoDateOrNull(expireAt) : null
 
   // Sum only what the vendor actually reports as granted in bills.
   // If bills don't account for the current balance, report the balance with no window.
@@ -1454,7 +1472,7 @@ async function queryUsage(token, account = "") {
     saveTop(account, grants, top)
     grantedFromBills = top
   }
-  const runsOutAt = soonestExpMs ? new Date(soonestExpMs).toISOString() : null
+  const runsOutAt = soonestExpMs ? isoDateOrNull(soonestExpMs) : null
   const runsOut = soonestExpMs ? Math.min(avail, expiringPts) : 0
 
   // The daily pool comes first when the vendor reports it: 300 credits a day,
@@ -1477,7 +1495,7 @@ async function queryUsage(token, account = "") {
     // one, and the percentage stays honest.
     const limit = Math.max(DAILY_POOL_CAP, dailyRemain, dailyUnexpired)
     const usedPts = Math.max(0, limit - dailyRemain)
-    const dailySoonestAt = dailySoonestMs ? new Date(dailySoonestMs).toISOString() : null
+    const dailySoonestAt = dailySoonestMs ? isoDateOrNull(dailySoonestMs) : null
     windows.push({
       name: "Daily pool",
       used: limit > 0 ? (100 * usedPts) / limit : 0,
@@ -1508,14 +1526,14 @@ async function queryUsage(token, account = "") {
   if (windows.length === 0) {
     return {
       ...(plan ? { plan } : {}),
-      ...(proEnable && expireAt ? { until: new Date(expireAt).toISOString() } : {}),
+      ...(untilIso ? { until: untilIso } : {}),
       balance: `${avail} credits`,
       windows,
     }
   }
   return {
     ...(plan ? { plan } : {}),
-    ...(proEnable && expireAt ? { until: new Date(expireAt).toISOString() } : {}),
+    ...(untilIso ? { until: untilIso } : {}),
     windows,
   }
 }
@@ -2758,6 +2776,7 @@ export const _internal = {
   streamIdleMs,
   streamTotalMs,
   beijingTodayKey,
+  isoDateOrNull,
   billKey,
   clientChatHeaders,
   desktopHeaders,
