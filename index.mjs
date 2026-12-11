@@ -1623,26 +1623,37 @@ function claimRuntimeNode() {
 // detail=null → 明明领到了却报「脚本失败」。改成从尾部做括号配平。
 function lastJsonObject(text) {
   const s = String(text || "")
-  for (let end = s.lastIndexOf("}"); end >= 0; end = s.lastIndexOf("}", end - 1)) {
-    let depth = 0
-    let inStr = false
-    let esc = false
-    let start = -1
-    for (let i = end; i >= 0; i--) {
-      const ch = s[i]
-      if (inStr) {
-        if (esc) esc = false
-        else if (ch === "\\") esc = true
-        else if (ch === '"') inStr = false
-        continue
-      }
-      if (ch === '"') { inStr = true; continue }
-      if (ch === "}") depth++
-      else if (ch === "{") { depth--; if (depth === 0) { start = i; break } }
+  // 第二十七轮：旧代码从最后一个 } 反向扫描找配对 {，但反向的字符串/转义
+  // 判定是坏的——串值里含奇数个转义引号（如 {"reason":"said \"hi"}）时，
+  // 反向把 \" 当成串边界，inStr 错位，配对 { 找不到 → 返回 null。领取脚本
+  // 明明成功了，结果却被当「脚本失败/超时无结果」丢掉。改正向扫描：转义
+  // 处理天然正确，记录每个顶层 {…} 候选，返回最后一个能解析的。
+  let last = null
+  let depth = 0
+  let inStr = false
+  let esc = false
+  let start = -1
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i]
+    // 合法 JSON 字符串不含裸换行：遇裸换行重置串状态，日志行里的 stray
+    // 引号就不会吞掉后面的 JSON（深度跨行保留，兼容 pretty-print）。
+    if (ch === "\n") { inStr = false; esc = false; continue }
+    if (inStr) {
+      if (esc) esc = false
+      else if (ch === "\\") esc = true
+      else if (ch === '"') inStr = false
+      continue
     }
-    if (start >= 0) { try { return JSON.parse(s.slice(start, end + 1)) } catch {} }
+    if (ch === '"') { inStr = true; continue }
+    if (ch === "{") { if (depth === 0) start = i; depth++ }
+    else if (ch === "}") {
+      if (depth > 0 && --depth === 0 && start >= 0) {
+        try { last = JSON.parse(s.slice(start, i + 1)) } catch {}
+        start = -1
+      }
+    }
   }
-  return null
+  return last
 }
 
 // 超时必须杀整棵树。Windows 上 child.kill() 是 TerminateProcess，脚本里的

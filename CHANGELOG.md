@@ -682,3 +682,36 @@ usage/action/checkin 钩子，找到 2 处过期信号处理不一致。
 - 旧代码对照（`git archive HEAD` 0.4.16 到临时目录跑同一份测试）：**0 过 2 红**。
 - 复现（修前）：isExpiredError({signIn:"expired"}) 三处判据漏（只认 status）；
   checkin 失败结果无 signIn 字段。
+
+## 0.4.18 — lastJsonObject 反向扫描转义引号丢结果
+
+第二十七轮全面自检。这一轮把整个代码库再扫一遍（opencode.mjs 仅重导出、
+resilience.mjs 全量 pacing/breaker/retry/clarifyError、scripts/check.mjs、
+provider.models/fellBack/configModels/runtimeModel、parseCatalog/
+normalizeRaccoonThinking/levelForEffort/applyThinkingLevel/variantsFor/
+thinkingOf、numOf、decodeJwtClaims/hexIdToDecimal/extractUserId/
+extractDisplayName/maskPhone/vendorErrorText、normalizeEnvelope），并对全部
+纯函数灌对抗输入做模糊测试找崩溃/不变量违反，挖出 1 处真 bug。
+
+### 修（1 处）
+
+**lastJsonObject 反向扫描的字符串/转义判定是坏的，含转义引号的合法 JSON 被丢**
+旧代码从最后一个 } 反向扫描找配对 {，反向遇到串值里的转义引号 \" 时把它当成
+串边界，inStr 错位：串值含**奇数个**转义引号（如 {"reason":"said \"hi"}、
+{"details":"code \"0"}）时配对 { 找不到 → 返回 null。领取脚本明明成功打出了
+结果，runAutoClaim 却因 lastJsonObject(out)=null 报「脚本失败/超时无结果」，
+把成功当失败丢掉。实测 {"a":"x\"y"} 旧代码返回 null。
+改正向扫描：转义处理天然正确（esc 标志只在正向语义下成立），记录每个顶层
+{…} 候选、返回最后一个能解析的；并在裸换行处重置串状态（合法 JSON 字符串
+不含裸换行），日志行里的 stray 引号不再吞掉后面的 JSON，深度跨行保留兼容
+pretty-print。
+
+### 实测
+
+- 单测：159 → **161**（新增 AR27-1…AR27-2），全绿；`scripts/check.mjs` CHECK PASS。
+- 旧代码对照（`git archive HEAD` 0.4.17 到临时目录跑同一份测试）：AR27-1 **红**
+  （{"a":"x\"y"} → null），AR27-2 绿（多对象/嵌套/反斜杠旧代码本就过）。
+- 复现（修前）：lastJsonObject('{"a":"x\"y"}') = null；
+  lastJsonObject('{"reason":"one \" quote"}') = null。
+- 修后：上述两例正确返回对象；stray 引号日志、多对象取最后、最后一个畸形回退
+  前一个、反斜杠、嵌套全部正确（10/10 探针用例）。
