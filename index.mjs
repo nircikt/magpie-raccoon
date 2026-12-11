@@ -1524,6 +1524,21 @@ function usageAccount(a) {
   return String(a?.accountId || a?.uid || a?.phone || a?.name || "")
 }
 
+// 第二十六轮：过期判据统一。全库其余处（allBills/availablePoints/setting_info
+// catch/auth.refresh）都用 e.signIn==="expired"，但 performCheckIn 的账单 catch、
+// usage 与 checkin 的 401 刷新重试触发只认 e.status===401。apiGetJson 目前两者
+// 都设，可一旦错误被包装/重抛只保住 signIn（丢了 status），这三处就把过期当
+// 普通失败：不刷新重试、不标过期。统一认 signIn 或 401。
+function isExpiredError(e) {
+  return e?.signIn === "expired" || e?.status === 401
+}
+
+// checkin 失败结果：与 usage 钩子同口径回传 signIn，过期账号签到时宿主才标
+// 过期（旧代码只回 {outcome:"failed",message}，过期信号被吞）。
+function checkinFailure(e) {
+  return { outcome: "failed", message: e?.message ?? String(e), signIn: isExpiredError(e) ? "expired" : "kept" }
+}
+
 // usage 缓存（skill §4：成功 60s、失败 5s）：GUI 轮询 + 多 host 进程各自
 // 调 usage() 时，不缓存就是每个卡片刷新打 3+ 个厂商 API——「异常调用」
 // 限制码 200109 的触发条件之一。挂 globalThis 让同进程多份模块共享。
@@ -1941,7 +1956,7 @@ async function performCheckIn(a, save) {
   try {
     after = await grantBillsToday(token, today)
   } catch (e) {
-    if (e?.status === 401) throw e
+    if (isExpiredError(e)) throw e
     return billsReadFailedOutcome(claim, onboardingPts, hint, e?.message ?? String(e))
   }
 
@@ -2612,7 +2627,7 @@ export const RaccoonAuthPlugin = async ({ client, magpie } = {}) => {
           try {
             result = await cachedQueryUsage(a.access, usageAccount(a))
           } catch (e) {
-            if (e?.status === 401 && a.refresh && a.source !== "desktop") {
+            if (isExpiredError(e) && a.refresh && a.source !== "desktop") {
               const retryAuth = await currentAuth(client, a, true)
               a = retryAuth.a
               didRenew = true
@@ -2659,14 +2674,14 @@ export const RaccoonAuthPlugin = async ({ client, magpie } = {}) => {
           try {
             return settle(await performCheckIn(a, saveAuth))
           } catch (e) {
-            if (e?.status === 401 && a.refresh && a.source !== "desktop") {
+            if (isExpiredError(e) && a.refresh && a.source !== "desktop") {
               ;({ a } = await currentAuth(client, a, true))
               return settle(await performCheckIn(a, saveAuth))
             }
             throw e
           }
         } catch (e) {
-          return { outcome: "failed", message: e?.message ?? String(e) }
+          return checkinFailure(e)
         }
       },
       methods: [
@@ -2707,6 +2722,8 @@ export const _internal = {
   extractUserId,
   extractDisplayName,
   parseCatalog,
+  isExpiredError,
+  checkinFailure,
   catalogCacheFresh,
   warmCatalog,
   toSuccessAuth,

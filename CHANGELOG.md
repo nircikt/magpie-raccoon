@@ -647,3 +647,38 @@ warmCatalog/fetchLiveModels 缓存判据，找到 2 处。
   AR25-2 覆盖）。
 - 复现（修前）：陈旧缓存（at 超 TTL）调 warmCatalog → fetch 0 次、at 不刷新；
   parseCallbackInput("a.b.c") 收下返回 direct。
+
+## 0.4.17 — 过期判据统一 isExpiredError / checkin 失败回传 signIn
+
+第二十六轮全面自检。这一轮把整个代码库又扫了一遍：opencode2.mjs 全量
+（wrapFetch 边界/placeholder/method-signal/arrayBuffer、credentialOf/authOfValue、
+modelOf/internalOf、setupPlugin 的 getAuth/loaderOptions/refresh，第六/十五轮
+修后无罪）、renewToken/callRefreshApi/sessionFor/turnOf/conversationStamp、
+incomeBillsV2 游标/allBills 退路/availablePoints/topBalance/saveTop/queryUsage
+窗口（#936/#1030 修后无罪）、body-slim canonical/dedupeMessages（第十七轮
+修后无罪）、clientChatHeaders/desktopHeaders、normalizeEnvelope/apiGetJson/
+restrictedAnswer、performCheckIn/grantBillsToday/settleNewGrants/autoClaimNote/
+claimedOutcome/claimDesktopOnboardingGrant、autoClaimDaily/runAutoClaim/
+killProcessTree、browserSignIn loopback（state/host/CSP 严格，无罪）、
+usage/action/checkin 钩子，找到 2 处过期信号处理不一致。
+
+### 修（2 处）
+
+1. **过期判据三处只认 status===401，与全库 signIn==="expired" 标准不一致**
+   performCheckIn 的账单 catch、usage 与 checkin 的 401 刷新重试触发都用
+   `e?.status === 401`，而 allBills/availablePoints/setting_info catch/auth.refresh
+   等十余处用 `e?.signIn === "expired"`。apiGetJson 目前两者都设，所以暂未触发，
+   但错误一旦被包装/重抛只保住 signIn（丢 status），这三处就把过期当普通失败：
+   不刷新重试、不标过期。抽出纯函数 isExpiredError(e)=signIn==="expired"||status===401，
+   三处统一。
+2. **checkin 外层 catch 吞掉过期信号**
+   usage 钩子失败回 `signIn: expired/kept`，checkin 钩子旧代码只回
+   `{outcome:"failed",message}` 无 signIn——过期账号签到时宿主拿不到过期标记。
+   抽出纯函数 checkinFailure(e)，与 usage 同口径回传 signIn。
+
+### 实测
+
+- 单测：157 → **159**（新增 AR26-1…AR26-2），全绿；`scripts/check.mjs` CHECK PASS。
+- 旧代码对照（`git archive HEAD` 0.4.16 到临时目录跑同一份测试）：**0 过 2 红**。
+- 复现（修前）：isExpiredError({signIn:"expired"}) 三处判据漏（只认 status）；
+  checkin 失败结果无 signIn 字段。
