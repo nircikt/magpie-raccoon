@@ -22,7 +22,7 @@
 //   RC_ACCESS_TOKEN=... node scripts/claim-captcha.mjs       # 免读 plugin-auth.json
 
 import { spawn } from "node:child_process"
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs"
+import { existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { createServer } from "node:net"
@@ -78,11 +78,38 @@ const freePort = () => new Promise((res, rej) => {
   s.listen(0, "127.0.0.1", () => { const p = s.address().port; s.close(() => res(p)) })
 })
 
+// 被 kill / 超时 / 断电时 finally 不会执行，临时 profile 会留在 %TMP%。
+// 每 11 次失败就攒出上百 MB，所以：开跑前扫掉一小时前的旧 profile，并挂一个 exit 兜底。
+function sweepStaleProfiles(maxAgeMs = 3600_000) {
+  const base = tmpdir()
+  let names = []
+  try { names = readdirSync(base) } catch { return 0 }
+  let n = 0
+  for (const name of names) {
+    if (!name.startsWith("rc-claim-profile-")) continue
+    const p = join(base, name)
+    try {
+      if (Date.now() - statSync(p).mtimeMs > maxAgeMs) { rmSync(p, { recursive: true, force: true }); n++ }
+    } catch {}
+  }
+  return n
+}
+
+function guardProfileCleanup(profile) {
+  const kill = () => { try { rmSync(profile, { recursive: true, force: true }) } catch {} }
+  process.once("exit", kill)
+  for (const sig of ["SIGINT", "SIGTERM"]) {
+    try { process.once(sig, () => { kill(); process.exit(1) }) } catch {}
+  }
+}
+
 async function launchChrome() {
   const bin = chromePath()
   if (!bin) throw new Error("本机找不到 Chrome/Edge")
+  sweepStaleProfiles()
   const port = await freePort()
   const profile = mkdtempSync(join(tmpdir(), "rc-claim-profile-"))
+  guardProfileCleanup(profile)
   // 有头（headless 会被判 F001），窗口挪到屏幕外，避免打断用户
   const proc = spawn(bin, [
     `--remote-debugging-port=${port}`,
@@ -341,4 +368,4 @@ if (isMain) {
     .then((r) => { console.log(JSON.stringify(r, null, 2)); process.exit(r.ok ? 0 : 1) })
     .catch((e) => { console.error("FAILED:", e.message); process.exit(1) })
 }
-export { solveSlider, claim, trajectory }
+export { solveSlider, claim, trajectory, sweepStaleProfiles }

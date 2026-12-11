@@ -5,11 +5,12 @@
 
 import { test } from "node:test"
 import assert from "node:assert/strict"
-import { readFileSync } from "node:fs"
+import { readFileSync, existsSync, mkdtempSync, rmSync, utimesSync } from "node:fs"
+import { tmpdir } from "node:os"
 import { join, dirname } from "node:path"
 import { fileURLToPath } from "node:url"
 
-import { trajectory, claim } from "../scripts/claim-captcha.mjs"
+import { trajectory, claim, sweepStaleProfiles } from "../scripts/claim-captcha.mjs"
 import { leaksOf, LOCAL_PATH } from "../scripts/check.mjs"
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..")
@@ -142,6 +143,23 @@ test("AK8 claim：--dry 只过滑块不提交", async () => {
     assert.equal(out.dryRun, true)
     assert.equal(s.calls.some((c) => c.path.endsWith("/daily-claim")), false)
   } finally { s.restore() }
+})
+
+test("AK11 残留 profile 自动清扫（超时被 kill 时 finally 不跑，别越攒越多）", () => {
+  const base = tmpdir()
+  const oldDir = mkdtempSync(join(base, "rc-claim-profile-"))
+  const freshDir = mkdtempSync(join(base, "rc-claim-profile-"))
+  try {
+    // 把 one 的 mtime 推到两小时前
+    const past = new Date(Date.now() - 2 * 3600_000)
+    utimesSync(oldDir, past, past)
+    const n = sweepStaleProfiles(3600_000)
+    assert.ok(n >= 1, `应至少清掉 1 个旧 profile，实际 ${n}`)
+    assert.equal(existsSync(oldDir), false, "两小时前的 profile 必须被删")
+    assert.equal(existsSync(freshDir), true, "刚建的 profile 绝不能被删")
+  } finally {
+    for (const d of [oldDir, freshDir]) { try { rmSync(d, { recursive: true, force: true }) } catch {} }
+  }
 })
 
 // ---- 发布清单 & 泄漏门 ----

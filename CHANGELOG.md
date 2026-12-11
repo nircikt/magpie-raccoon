@@ -255,3 +255,11 @@ fork of `magpie-community/plugins` `packages/raccoon`（@magpie-community/openco
 - 装机实测（0.4.1 前身代码 + 该修复）：从 `~/.config/magpie/plugins/node_modules/@magpie-community/opencode-raccoon-auth`
   直跑 `--dry` → `slider.ok=true`、`paramLen=280`、`CertifyId: JufG1u20FJ`；
   经 `autoClaimDaily` → `ok=true`，37.2 s。
+
+## 0.4.2 — 临时 Chrome profile 不再累积
+
+- 实测本机 `%TMP%` 里攒了 **11 个** `rc-claim-profile-*`：进程被超时 kill 时 `finally` 不会执行，
+  每次失败留下一个完整 Chrome 用户目录（几十 MB 起）。
+- 加 `sweepStaleProfiles()`：起浏览器前先删一小时前的旧 profile；
+  加 `guardProfileCleanup()`：`process.once("exit")` + SIGINT/SIGTERM 兜底删当前 profile。
+- 新增离线回归 AK11：两小时前的 profile 必须被清、刚建的绝不能被清。
