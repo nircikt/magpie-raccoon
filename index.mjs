@@ -125,10 +125,16 @@ async function normalizeEnvelope(res) {
   )
 }
 
-const desktopPlatform = (plat = process.platform) => (plat === "darwin" ? "desktop-mac" : "desktop-windows")
+// 第二十二轮：旧三元 `darwin ? mac : windows` 把 Linux（及任何非 mac）一律
+// 报成 desktop-windows——Linux 宿主上的 web API 调用谎报平台。补 linux 分支。
+const desktopPlatform = (plat = process.platform) =>
+  plat === "darwin" ? "desktop-mac" : plat === "linux" ? "desktop-linux" : "desktop-windows"
 const desktopHeaders = () => ({
   "X-Client-Platform": desktopPlatform(),
-  "X-Client-Version": "v1.0.0",
+  // 第二十二轮：版本与 chat 路径同源（CLIENT_APP_VERSION），旧硬编码 v1.0.0
+  // 让 setting_info/claim/onboarding 这些 web API 调用冒充一个过时客户端，
+  // 与精心维护的桌面端身份（BUG-G：非官方/过时头触发 200109）不一致。
+  "X-Client-Version": `v${CLIENT_APP_VERSION}`,
 })
 
 // ---- 桌面客户端的出网请求头 -------------------------------------------------
@@ -2695,6 +2701,7 @@ export const _internal = {
   beijingTodayKey,
   billKey,
   clientChatHeaders,
+  desktopHeaders,
   restrictedSaid,
   restrictedAnswer,
   normalizeEnvelope,

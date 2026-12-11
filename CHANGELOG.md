@@ -532,3 +532,30 @@ billKey、grantBillsToday/incomeBillsV2（复核无罪），在 **签到结算**
 - 旧代码对照（`git archive HEAD` 0.4.11 到临时目录跑同一份测试）：**0 过 2 红**。
 - 复现（修前）：reward 账单在 beforeKeys 时 settle 仍加 onboardingPts；
   claim code 200 被说成「自动领取完成」而非「成功」。
+
+## 0.4.13 — 桌面平台头不再把 Linux 谎报 windows、web API 客户端版本与 chat 同源
+
+第二十二轮全面自检。这一轮扫的是 **loader fetch 编排全量**（pacing→熔断→出网→
+401 刷新重试→429/5xx 退避→信封归一→Retry-After 补全→熔断记账，无罪）、
+configModels/runtimeModel、claimDesktopOnboardingGrant、readDesktopAuth、
+cachedQueryUsage、accountPhoneOf/evictPhoneCache（复核无罪）、stainless 头映射，
+在 **桌面客户端出网头**找到 2 处。
+
+### 修（2 处，均在 desktopHeaders/desktopPlatform）
+
+1. **Linux 谎报 desktop-windows**（`desktopPlatform`）
+   旧三元 `darwin ? "desktop-mac" : "desktop-windows"` 把 Linux（及任何非 mac）
+   一律报成 desktop-windows。Linux 宿主上 setting_info/claim/onboarding 这些
+   web API 调用的 X-Client-Platform 谎报平台。补 linux 分支 → desktop-linux。
+2. **web API 客户端版本过时**（`desktopHeaders`）
+   X-Client-Version 硬编码 "v1.0.0"，而 chat 路径发 `v${CLIENT_APP_VERSION}`
+   （v1.3.0）。同一个桌面客户端两条路冒充不同版本，过时版本与 BUG-G 精心维护的
+   官方身份不一致（非官方/过时头是 200109 触发条件之一）。改为同源 CLIENT_APP_VERSION。
+   desktopHeaders 补进 _internal 导出以便离线测。
+
+### 实测
+
+- 单测：149 → **151**（新增 AR22-1…AR22-2），全绿；`scripts/check.mjs` CHECK PASS。
+- 旧代码对照（`git archive HEAD` 0.4.12 到临时目录跑同一份测试）：**0 过 2 红**。
+- 复现（修前）：desktopPlatform("linux")==="desktop-windows"；
+  desktopHeaders 版本 v1.0.0 ≠ chat v1.3.0。
