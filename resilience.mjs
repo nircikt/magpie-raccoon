@@ -194,15 +194,27 @@ export async function clarifyError(res, retried) {
   try {
     text = await res.text()
   } catch {
-    return res
+    // 第二十三轮：res.text() 抛错时 body 已 disturbed/锁死，原样返回 res
+    // 会让下游（rewriteSseModel → new Response(res.body)）拿到空/不可读的
+    // body，错误响应彻底失声。合成一句能看的话，与空 body 路径同文案。
+    const note = retried > 0 ? `（已重试 ${retried} 次）` : ""
+    const body = JSON.stringify({
+      error: { message: `商汤小浣熊上游错误 HTTP ${res.status}${note}`, type: "api_error" },
+    })
+    return responseWith(res, { body, headers: withoutBodyHeaders(res) })
   }
   const meaning = text.trim()
   let empty = !meaning || meaning === "{}" || meaning === "null"
   if (!empty) {
     try {
       const obj = JSON.parse(meaning)
-      const msg = obj?.error?.message ?? obj?.message ?? obj?.msg ?? obj?.details
-      empty = !String(msg ?? "").trim()
+      // 第二十三轮：只有「对象且无错误文案」才算空。数组/原始值（如 `5`、
+      // `"raw"`、`[1,2]`）是厂商真实错误体，旧代码 msg=undefined 一律判空、
+      // 替换成通用文案，把原文丢了（违背「真有错误文案的一律不动」）。
+      if (obj && typeof obj === "object" && !Array.isArray(obj)) {
+        const msg = obj?.error?.message ?? obj?.message ?? obj?.msg ?? obj?.details
+        empty = !String(msg ?? "").trim()
+      }
     } catch {
       // 非 JSON 错误文本：原文保留
     }

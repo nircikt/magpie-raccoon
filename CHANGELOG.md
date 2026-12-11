@@ -559,3 +559,31 @@ cachedQueryUsage、accountPhoneOf/evictPhoneCache（复核无罪）、stainless 
 - 旧代码对照（`git archive HEAD` 0.4.12 到临时目录跑同一份测试）：**0 过 2 红**。
 - 复现（修前）：desktopPlatform("linux")==="desktop-windows"；
   desktopHeaders 版本 v1.0.0 ≠ chat v1.3.0。
+
+## 0.4.14 — clarifyError 不再返回损坏 body、JSON 数组/原始值错误体保留原文
+
+第二十三轮全面自检。这一轮复核了 **body-slim 全量**（canonical 递归键序、相邻
+语义全等、重复 system 的 prevKey 前进，第十七轮修后无罪）、**plugin 导出钩子**
+（config/provider.models/auth.refresh/usage/action/checkin/methods，无罪）、
+dropUsageCache（双键清除，无罪）、normalizeEnvelope/restrictedAnswer（复核无罪），
+在 **resilience.clarifyError** 找到 2 处。
+
+### 修（2 处，均在 clarifyError）
+
+1. **body 读取失败返回已损坏的 res**
+   `text = await res.text()` 抛错（网络中断 / body 已 disturbed）时，旧 catch
+   直接 `return res`。但 res.text() 已把 body 流消费/锁死，下游
+   rewriteSseModel → `new Response(res.body)` 拿到空/不可读 body，错误响应彻底
+   失声。改为合成一句能看的话（与空 body 路径同文案：HTTP 状态 + 重试次数）。
+2. **JSON 数组/原始值错误体被误判为空**
+   旧代码对任何 JSON.parse 成功的 body 取 `obj?.error?.message ?? …`，数组/
+   原始值（`5`、`"raw"`、`[1,2]`、`true`）这些字段全 undefined → msg 空 →
+   判空 → 替换成通用文案，把厂商真实错误体丢了（违背「真有错误文案的一律不动」）。
+   改为只有「对象且无错误文案」才判空；数组/原始值保留原文。
+
+### 实测
+
+- 单测：151 → **153**（新增 AR23-1…AR23-2），全绿；`scripts/check.mjs` CHECK PASS。
+- 旧代码对照（`git archive HEAD` 0.4.13 到临时目录跑同一份测试）：**0 过 2 红**。
+- 复现（修前）：读取即报错的 502 body → clarifyError 返回的 res.text() 抛
+  「Body is unusable」；`5`/`[1,2]` 错误体被替换成「上游错误 HTTP 500」。
