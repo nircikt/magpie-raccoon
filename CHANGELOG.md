@@ -354,3 +354,45 @@ fork of `magpie-community/plugins` `packages/raccoon`（@magpie-community/openco
 - 真机（网关 `http://127.0.0.1:3425/v1`，`raccoon/sn-glm-5-3-flash`）：
   流式 200 / 13 帧 / 12 data 帧 / `[DONE]` 1 个 / model 改写正确 / 4256ms；
   非流式 200 / content「收到」/ 2703ms
+
+## 0.4.7 — 预检真停手、领取判定认字符串码、CDP 定时器不泄漏
+
+第十六轮全面自检。这一轮扫的是**自动领取脚本**（`scripts/claim-captcha.mjs`）的
+预检裁决、业务码判定、CDP 生命周期，以及宿主侧的领取文案归一。
+
+### 修（4 处）
+
+1. **预检 429/5xx 真停手**（`precheckVerdict`）
+   注释一直写着「令牌失效/被限流时先停手」，但代码只认 401/403——429/500/502/503
+   照样起浏览器、白过一遍滑块（~40s），到 prepare 才撞同一堵墙，还多暴露一次风控
+   指纹。现在把裁决提成纯函数 `precheckVerdict()`：非 200 一律停手，429 单独说
+   「厂商限流，稍后再试」。今日已领（ok:true 短路）与活动关闭的既有行为不变。
+2. **领取判定认 number/string 双形态业务码**（`claimVerdict`）
+   厂商业务码在不同端点混用 number/string（`index.mjs` 的 `ENVELOPE_SUCCESS_CODES`
+   就是为此收 `"0"`/`"200"`）。领取脚本原来用 `=== 1000204` / `=== 0` 严格比较，
+   字符串 `"1000204"` 会漏过「已领取」被当成失败、`"0"` 被当成未成功。统一
+   `Number()` 归一，提成纯函数 `claimVerdict()`。空体（502/网关黑洞）的
+   `captchaAccepted` 仍是 `null`，不知道就是不知道。
+3. **CDP 每次调用的 30s 定时器结算即清**（`Cdp._settle` / `send`）
+   原来每个 `send` 都留一个活定时器（一次滑块 50+ 个），事件循环被白白拽住。
+   现在响应到达 / 超时 / 错误三条路径都 `clearTimeout` 并从 `timers` 表删除，
+   定时器 `unref()`，迟到响应不再二次结算。
+4. **预检/领取 fetch 加 20s 超时**
+   无超时的 fetch 在网络黑洞下会挂满 180s 看门狗才死，报错还只是「总超时」看不出
+   卡在哪。`precheck`、`claim` 的 prepare/claim/setting_info 都加 `AbortSignal.timeout(20_000)`。
+5. **宿主领取文案认字符串码**（`autoClaimNote`）
+   `c.claim.code === 0` 同样改 `Number(...) === 0`，字符串 `"0"` 也说「自动领取成功」，
+   不降级成「自动领取完成（…）」。
+
+### 实测
+
+- 单测：134 → **138**（新增 AR16-1…AR16-4），全绿；`scripts/check.mjs` CHECK PASS。
+- 旧代码对照（`git archive HEAD` 到临时目录跑同一份测试）：**0 过 4 红**
+  - AR16-1 红 → 旧实现 429/5xx 不停手
+  - AR16-2 红 → 旧实现字符串码判错
+  - AR16-3 红 → 旧实现定时器不清
+  - AR16-4 红 → 旧实现字符串 `"0"` 降级文案
+- 真机（2026-12-11，网关 `http://127.0.0.1:3425/v1`，`raccoon/sn-glm-5-3-flash`）：
+  prepare 200 `code=0`(number)/`biz="OK"`/claim_token 有/points 300；
+  daily-claim(dummy) 400 `code=1000201`(number)；setting_info `daily.status="claimed"`
+  （今日 300 已于 15:20:56+08:00 到账，预检短路 ~0.2s，不重复提交）。

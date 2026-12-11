@@ -196,7 +196,17 @@ async function launchChrome() {
 
 // ---------- 极简 CDP ----------
 class Cdp {
-  constructor(ws) { this.ws = ws; this.id = 0; this.waiters = new Map(); this.sessionId = null }
+  constructor(ws) { this.ws = ws; this.id = 0; this.waiters = new Map(); this.timers = new Map(); this.sessionId = null }
+  // 第十六轮：响应到达要清掉那次调用的 30s 定时器。原来每个 send 都留一个
+  // 活定时器（一次滑块 50+ 个），事件循环被白白拽住；结算路径统一走这里。
+  _settle(m) {
+    if (!m.id || !this.waiters.has(m.id)) return
+    const { res, rej } = this.waiters.get(m.id)
+    this.waiters.delete(m.id)
+    const t = this.timers.get(m.id)
+    if (t) { clearTimeout(t); this.timers.delete(m.id) }
+    m.error ? rej(new Error(m.error.message)) : res(m.result)
+  }
   static async open(httpBase) {
     const list = await (await fetch(`${httpBase}/json/list`)).json()
     let page = list.find((t) => t.type === "page")
@@ -204,13 +214,7 @@ class Cdp {
     const ws = new WebSocket(page.webSocketDebuggerUrl)
     await new Promise((res, rej) => { ws.onopen = res; ws.onerror = () => rej(new Error("ws 连接失败")) })
     const c = new Cdp(ws)
-    ws.onmessage = (ev) => {
-      const m = JSON.parse(ev.data)
-      if (m.id && c.waiters.has(m.id)) {
-        const { res, rej } = c.waiters.get(m.id); c.waiters.delete(m.id)
-        m.error ? rej(new Error(m.error.message)) : res(m.result)
-      }
-    }
+    ws.onmessage = (ev) => c._settle(JSON.parse(ev.data))
     return c
   }
   send(method, params = {}) {
@@ -218,7 +222,11 @@ class Cdp {
     return new Promise((res, rej) => {
       this.waiters.set(id, { res, rej })
       this.ws.send(JSON.stringify({ id, method, params }))
-      setTimeout(() => { if (this.waiters.delete(id)) rej(new Error(`${method} 超时`)) }, 30000)
+      const t = setTimeout(() => {
+        if (this.waiters.delete(id)) { this.timers.delete(id); rej(new Error(`${method} 超时`)) }
+      }, 30000)
+      t.unref?.()
+      this.timers.set(id, t)
     })
   }
   async eval(expression, awaitPromise = true) {
@@ -343,6 +351,9 @@ async function solveSlider(cdp, { seed = Date.now() } = {}) {
 // 一次 setting_info 就能提前判定（顺手还能知道今天到底能不能领）。
 async function precheck(token) {
   const r = await fetch(`${ORIGIN}/api/web/office/v3/setting_info`, {
+    // 第十六轮：无超时的 fetch 在网络黑洞下会挂满 180s 看门狗才死，
+    // 报错还只是「总超时」看不出卡在哪。20s 单独封顶，失败原因直指预检。
+    signal: AbortSignal.timeout(20_000),
     headers: {
       "X-Raccoon-Language": "zh",
       Authorization: `Bearer ${token}`,
@@ -356,6 +367,21 @@ async function precheck(token) {
   return { status: r.status, code: body?.code, biz: body?.biz_code, message: body?.message, daily }
 }
 
+// 厂商的业务码在不同端点上有 number/string 两种形态（index.mjs 的
+// ENVELOPE_SUCCESS_CODES 就是为此收 "0"/"200"）。领取判定统一 Number() 归一，
+// 别让 "1000204"（字符串）漏过「已领取」判定被当成失败。
+function claimVerdict(status, body) {
+  const code = Number(body?.code)
+  const biz = String(body?.biz_code ?? "")
+  // 1000204 = 今天已经领过了：验证码一样被接受，属于「无事可做」，不是失败
+  const claimed = code === 1000204 || biz === "POINTS_DAILY_CLAIM_ALREADY_CLAIMED"
+  const ok = (status === 200 && code === 0) || claimed
+  // 只有拿到明确业务码才敢下结论；502/网关空体这类「不知道」必须是 null，不能算通过
+  const captchaBad = code === 1000201 || biz === "POINTS_DAILY_CLAIM_CAPTCHA_INVALID"
+  const captchaAccepted = !body ? null : !captchaBad
+  return { claimed, ok, captchaAccepted }
+}
+
 async function claim(token, captchaParam, { dry = false } = {}) {
   const H = {
     "Content-Type": "application/json",
@@ -366,14 +392,14 @@ async function claim(token, captchaParam, { dry = false } = {}) {
     Referer: `${ORIGIN}/work/home`,
   }
   const post = async (path, body) => {
-    const r = await fetch(ORIGIN + path, { method: "POST", headers: H, body: JSON.stringify(body) })
+    const r = await fetch(ORIGIN + path, { method: "POST", headers: H, body: JSON.stringify(body), signal: AbortSignal.timeout(20_000) })
     return { status: r.status, body: await r.json().catch(() => null) }
   }
   const prep = await post("/api/web/points/v2/daily-claim/prepare", {})
   // setting_info 只是旁证：网络抖一下不该让「滑块已经过了」的这次提交白扔。
   let setting = null
   try {
-    const st = await fetch(`${ORIGIN}/api/web/office/v3/setting_info`, { headers: { "X-Raccoon-Language": "zh", Authorization: `Bearer ${token}`, "User-Agent": UA } })
+    const st = await fetch(`${ORIGIN}/api/web/office/v3/setting_info`, { signal: AbortSignal.timeout(20_000), headers: { "X-Raccoon-Language": "zh", Authorization: `Bearer ${token}`, "User-Agent": UA } })
     setting = await st.json().catch(() => null)
   } catch {}
   const out = {
@@ -399,16 +425,34 @@ async function claim(token, captchaParam, { dry = false } = {}) {
   if (dry) { out.dryRun = true; out.skip = "只测滑块，不提交"; return out }
   const c = await post("/api/web/points/v2/daily-claim", { claim_token: claimToken, captcha_param: captchaParam })
   out.claim = { status: c.status, code: c.body?.code, biz: c.body?.biz_code, message: c.body?.message, details: c.body?.details, available: c.body?.data?.available_points }
-  // 1000204 = 今天已经领过了：验证码一样被接受，属于「无事可做」，不是失败
-  out.claimed = c.body?.code === 1000204 || c.body?.biz_code === "POINTS_DAILY_CLAIM_ALREADY_CLAIMED"
-  out.ok = (c.status === 200 && c.body?.code === 0) || out.claimed
-  // 只有拿到明确业务码才敢下结论；502/网关空体这类「不知道」必须是 null，不能算通过
-  const captchaBad = c.body?.code === 1000201 || c.body?.biz_code === "POINTS_DAILY_CLAIM_CAPTCHA_INVALID"
-  out.captchaAccepted = !c.body ? null : !captchaBad
+  Object.assign(out, claimVerdict(c.status, c.body))
   return out
 }
 
 // ---------- main ----------
+// 预检裁决单独提出来（能离线测）。第十六轮：注释一直写着「令牌失效/被限流时
+// 先停手」，但代码只认 401/403——429/5xx 照样起浏览器、白过一遍滑块（~40s），
+// 到 prepare 才撞同一堵墙，还多暴露一次风控指纹。非 200 一律停手。
+function precheckVerdict(pc) {
+  if (pc.status === 401 || pc.status === 403) {
+    return { stop: true, ok: false, reason: `令牌不可用（HTTP ${pc.status}），跳过自动领取` }
+  }
+  if (pc.status === 429) {
+    return { stop: true, ok: false, reason: "厂商限流（HTTP 429），跳过自动领取，稍后再试" }
+  }
+  if (pc.status !== 200) {
+    return { stop: true, ok: false, reason: `预检失败（HTTP ${pc.status}），跳过自动领取` }
+  }
+  // 活动关掉了就没有 claimable 可言，别为它起浏览器
+  if (pc.daily && pc.daily.enabled === false) {
+    return { stop: true, ok: false, reason: "每日积分活动未开启，跳过自动领取" }
+  }
+  if (pc.daily && pc.daily.status === "claimed") {
+    return { stop: true, ok: true, reason: "今日已领取，无需再过验证码", claim: { claimed: true, skip: "今日已领取" } }
+  }
+  return { stop: false }
+}
+
 // 需要 Node 22+ 的内置 WebSocket；没有就直说，别让运行到一半抛
 // "WebSocket is not defined" 这种让人无从下手的错误。
 function assertRuntime() {
@@ -422,18 +466,13 @@ async function main() {
   const dry = !!arg("dry", false)
   const attach = arg("attach", null)
   const token = accessToken()
-  // 令牌失效/被限流时先停手：否则要白起一个浏览器、白过一遍滑块，最后才 401
+  // 令牌失效/被限流/预检失败时先停手：否则要白起一个浏览器、白过一遍滑块，
+  // 到 prepare 才撞同一堵墙（第十六轮：429/5xx 原来不停手）。
   if (!dry) {
     const pc = await precheck(token)
-    if (pc.status === 401 || pc.status === 403) {
-      return { ok: false, reason: `令牌不可用（HTTP ${pc.status}），跳过自动领取`, precheck: pc }
-    }
-    // 活动关掉了就没有 claimable 可言，别为它起浏览器
-    if (pc.daily && pc.daily.enabled === false) {
-      return { ok: false, reason: "每日积分活动未开启，跳过自动领取", precheck: pc }
-    }
-    if (pc.daily && pc.daily.status === "claimed") {
-      return { ok: true, reason: "今日已领取，无需再过验证码", precheck: pc, claim: { claimed: true, skip: "今日已领取" } }
+    const v = precheckVerdict(pc)
+    if (v.stop) {
+      return { ok: v.ok, reason: v.reason, precheck: pc, ...(v.claim ? { claim: v.claim } : {}) }
     }
   }
   let browser = null
@@ -506,4 +545,4 @@ if (isMain) {
       process.exit(1)
     })
 }
-export { solveSlider, claim, trajectory, sweepStaleProfiles, normalizeToken, precheck, assertRuntime }
+export { solveSlider, claim, trajectory, sweepStaleProfiles, normalizeToken, precheck, assertRuntime, precheckVerdict, claimVerdict, Cdp }

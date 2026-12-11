@@ -1657,7 +1657,9 @@ function autoClaimNote(autoClaim, claim) {
     return claim === "claimable" ? `自动领取未成（${autoClaim.reason || "未知原因"}）` : ""
   }
   const c = autoClaim?.detail?.claim || {}
-  const real = !!c.claim && (c.claim.code === 0 || c.claim.biz === "OK")
+  // 业务码有 number/string 两种形态（ENVELOPE_SUCCESS_CODES 同源问题）：
+  // "0"（字符串）也是真领取，别把成功说成「完成（…）」。
+  const real = !!c.claim && (Number(c.claim.code) === 0 || c.claim.biz === "OK")
   if (real) return "自动领取成功"
   if (c.claimed) return "预检确认今日已领取（未重复提交）"
   return `自动领取完成${c.skip ? `（${c.skip}）` : ""}`
