@@ -1684,8 +1684,9 @@ function autoClaimNote(autoClaim, claim) {
   }
   const c = autoClaim?.detail?.claim || {}
   // 业务码有 number/string 两种形态（ENVELOPE_SUCCESS_CODES 同源问题）：
-  // "0"（字符串）也是真领取，别把成功说成「完成（…）」。
-  const real = !!c.claim && (Number(c.claim.code) === 0 || c.claim.biz === "OK")
+  // "0"（字符串）也是真领取，别把成功说成「完成（…）」。第二十一轮：成功判据
+  // 对齐信封成功集（0/"0"/200/"200"），旧判据 Number(code)===0 漏掉 200 形态。
+  const real = !!c.claim && (ENVELOPE_SUCCESS_CODES.has(String(c.claim.code ?? "").trim()) || c.claim.biz === "OK")
   if (real) return "自动领取成功"
   if (c.claimed) return "预检确认今日已领取（未重复提交）"
   return `自动领取完成${c.skip ? `（${c.skip}）` : ""}`
@@ -1814,6 +1815,32 @@ async function grantBillsToday(token, today) {
 
 const desktopOnboardingSettled = claimState.settled
 
+// 第二十一轮：把「新增发放」结算提成纯函数（能离线测）。onboarding 双计守卫
+// 要看今日账单里有没有任何 reward_grant（after.some），而不是只看「新增」的
+// reward_grant：奖励账单早在 beforeKeys 里（今日已结算但 settled 标志没落盘，
+// alreadySettled=false 又跑了一遍 claimDesktopOnboardingGrant）时，旧判据
+// hasNewRewardBill=false 会把 onboardingPts 再加一遍，假报「+N」。beforeKeys
+// 缺失（前快照失败）时旧代码同样恒 false，守卫一并失效。
+function settleNewGrants(beforeKeys, after, onboardingPts) {
+  let newlyGranted = 0
+  const names = []
+  const list = Array.isArray(after) ? after : []
+  if (beforeKeys) {
+    for (const item of list) {
+      if (beforeKeys.has(billKey(item))) continue
+      newlyGranted += Math.floor(Number(item?.points) || 0)
+      const ev = String(item?.event_name || "积分发放")
+      if (!names.includes(ev)) names.push(ev)
+    }
+  }
+  const hasRewardBill = list.some((item) => String(item?.biz_type ?? "") === "reward_grant")
+  if (onboardingPts > 0 && !hasRewardBill) {
+    newlyGranted += onboardingPts
+    if (!names.includes("桌面端首次登录奖励")) names.push("桌面端首次登录奖励")
+  }
+  return { newlyGranted, names }
+}
+
 async function performCheckIn(a, save) {
   const token = a.access
   const today = beijingTodayKey()
@@ -1889,23 +1916,7 @@ async function performCheckIn(a, save) {
     return billsReadFailedOutcome(claim, onboardingPts, hint, e?.message ?? String(e))
   }
 
-  let newlyGranted = 0
-  let hasNewRewardBill = false
-  const names = []
-  if (beforeKeys) {
-    after.forEach((item) => {
-      if (beforeKeys.has(billKey(item))) return
-      const pts = Math.floor(Number(item?.points) || 0)
-      newlyGranted += pts
-      if (String(item?.biz_type ?? "") === "reward_grant") hasNewRewardBill = true
-      const ev = String(item?.event_name || "积分发放")
-      if (!names.includes(ev)) names.push(ev)
-    })
-  }
-  if (onboardingPts > 0 && !hasNewRewardBill) {
-    newlyGranted += onboardingPts
-    if (!names.includes("桌面端首次登录奖励")) names.push("桌面端首次登录奖励")
-  }
+  const { newlyGranted, names } = settleNewGrants(beforeKeys, after, onboardingPts)
 
   if (newlyGranted > 0) {
     return {
@@ -2696,6 +2707,7 @@ export const _internal = {
   lastJsonObject,
   autoClaimNote,
   claimedOutcome,
+  settleNewGrants,
   billsReadFailedOutcome,
   claimHint,
   claimWaitsToday,

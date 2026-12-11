@@ -503,3 +503,32 @@ applyThinkingLevel，无罪）、apiGetJson（复核无罪），在 **SSE 改写
 - 单测：145 → **147**（新增 AR20-1…AR20-2），全绿；`scripts/check.mjs` CHECK PASS。
 - 旧代码对照（`git archive HEAD` 0.4.10 到临时目录跑同一份测试）：**0 过 2 红**。
 - 复现（修前）：无 sseFrameAlive 导出；单帧无换行流改写后结尾无 \n\n。
+
+## 0.4.12 — 首登奖励不再双计、自动领取成功码对齐信封成功集
+
+第二十一轮全面自检。这一轮扫的是 **callRefreshApi 全量**（401/403 才 expired、
+429/400/408 留凭据，无罪）、vendorErrorText、clientChatHeaders、numOf、
+parseCatalog/fetchLiveModels/warmCatalog（倍率/限免/并发去重/失败退避，无罪）、
+billKey、grantBillsToday/incomeBillsV2（复核无罪），在 **签到结算**找到 2 处。
+
+### 修（2 处）
+
+1. **首登奖励双计**（`performCheckIn` → 提成 `settleNewGrants`）
+   onboarding 双计守卫旧判据 `!hasNewRewardBill`，而 hasNewRewardBill 只在
+   「新增」diff 里置位。奖励账单早在 beforeKeys（今日已结算但 settled 标志没
+   落盘，alreadySettled=false 又跑了一遍 claimDesktopOnboardingGrant）时，
+   diff 跳过它 → hasNewRewardBill=false → onboardingPts 再加一遍，假报「+N」。
+   beforeKeys 缺失（前快照失败）时旧代码恒 false，守卫一并失效。提成纯函数
+   `settleNewGrants(beforeKeys, after, onboardingPts)`：守卫改看今日账单里
+   有没有任何 reward_grant（`after.some`），与 before 快照成败无关。
+2. **自动领取成功码判据窄于信封成功集**（`autoClaimNote`）
+   注释 invoking「ENVELOPE_SUCCESS_CODES 同源问题」，判据却 `Number(code)===0`，
+   漏掉 200/"200" 形态。对齐信封成功集（0/"0"/200/"200"）：
+   `ENVELOPE_SUCCESS_CODES.has(String(code).trim()) || biz==="OK"`。
+
+### 实测
+
+- 单测：147 → **149**（新增 AR21-1…AR21-2），全绿；`scripts/check.mjs` CHECK PASS。
+- 旧代码对照（`git archive HEAD` 0.4.11 到临时目录跑同一份测试）：**0 过 2 红**。
+- 复现（修前）：reward 账单在 beforeKeys 时 settle 仍加 onboardingPts；
+  claim code 200 被说成「自动领取完成」而非「成功」。
