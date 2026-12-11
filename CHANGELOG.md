@@ -587,3 +587,31 @@ dropUsageCache（双键清除，无罪）、normalizeEnvelope/restrictedAnswer�
 - 旧代码对照（`git archive HEAD` 0.4.13 到临时目录跑同一份测试）：**0 过 2 红**。
 - 复现（修前）：读取即报错的 502 body → clarifyError 返回的 res.text() 抛
   「Body is unusable」；`5`/`[1,2]` 错误体被替换成「上游错误 HTTP 500」。
+
+## 0.4.15 — JSON→SSE 折叠把 message 转 delta、多行纯文本逐行拆 data:
+
+第二十四轮全面自检。这一轮扫的是 **resilience 上半全量**（pacing 串行尾巴、
+breaker 指数退避/半开重开、classifyTransient 524 不重试/529 瞬态、retryAfterMsOf
+秒/HTTP-date/封顶、backoffMs 抖动，无罪）、variantsFor/thinkingOf/levelForEffort/
+levelsOf/normalizeRaccoonThinking/applyThinkingLevel（复核无罪）、toSuccessAuth
+（type 最后写陷阱 #89，无罪）、fellBack、parseCatalog/fetchLiveModels（复核无罪）、
+rewriteSseModel 的 transform/flush/看门狗（第二十轮修后无罪），在 **JSON→SSE
+折叠路径**（stream:true 却收到 200 JSON 的防御兜底）找到 2 处。
+
+### 修（2 处，均在 rewriteSseModel 折叠分支）
+
+1. **message 未转 delta → 流式客户端空回复**
+   非流式成功体是 `choices[].message`，流式客户端（AI SDK/网关）读
+   `choices[].delta`。旧代码原样折成单帧 SSE，delta 缺失 → 客户端读到空回复。
+   把 message 转成 delta、object 标成 chat.completion.chunk、finish_reason 兜底 stop。
+2. **多行纯文本破坏 SSE 分帧**
+   非对象/数组分支旧代码 `data: ${payload}\n\n` 把多行文本塞进单个 data 字段。
+   SSE 按行分字段，裸换行后的行没有 data: 前缀被客户端当未知字段丢弃（内容丢失）。
+   逐行拆成 data: 行再空行收帧。
+
+### 实测
+
+- 单测：153 → **155**（新增 AR24-1…AR24-2），全绿；`scripts/check.mjs` CHECK PASS。
+- 旧代码对照（`git archive HEAD` 0.4.14 到临时目录跑同一份测试）：**0 过 2 红**。
+- 复现（修前）：折叠 chat.completion 后 choices[0].delta 缺失（只有 message）；
+  折叠 "a\nb" 得 `data: a\nb\n\n`（b 行被丢）。

@@ -989,12 +989,28 @@ function rewriteSseModel(res, requestedModel, signInHeader, wantsStream = false,
       } catch {}
       if (!obj || typeof obj !== "object" || Array.isArray(obj)) {
         const payload = String(text ?? "").trim()
-        return new Response(payload ? `data: ${payload}\n\n${SSE_DONE_FRAME}` : SSE_DONE_FRAME, {
-          status: res.status,
-          headers,
-        })
+        // 第二十四轮：多行纯文本不能塞进单个 data: 字段——SSE 按行分字段，
+        // 裸换行后的行没有「data:」前缀会被客户端当未知字段丢弃（内容丢失）。
+        // 逐行拆成 data: 行，再空行收帧。
+        const frame = payload
+          ? payload.split(/\r?\n/).map((l) => `data: ${l}`).join("\n") + "\n\n" + SSE_DONE_FRAME
+          : SSE_DONE_FRAME
+        return new Response(frame, { status: res.status, headers })
       }
       if (requestedModel && "model" in obj) obj.model = requestedModel
+      // 第二十四轮：非流式成功体是 choices[].message，流式客户端（AI SDK/网关）
+      // 读的是 choices[].delta。原样折成 SSE 帧会让 delta 缺失 → 空回复。
+      // 把 message 转成 delta，object 标成 chunk，finish_reason 兜底 stop。
+      if (Array.isArray(obj.choices)) {
+        obj.choices = obj.choices.map((c) => {
+          if (c && typeof c === "object" && c.message && !c.delta) {
+            const { message, ...rest } = c
+            return { ...rest, delta: message, finish_reason: c.finish_reason ?? "stop" }
+          }
+          return c
+        })
+      }
+      if (obj.object === "chat.completion") obj.object = "chat.completion.chunk"
       return new Response(`data: ${JSON.stringify(obj)}\n\n${SSE_DONE_FRAME}`, { status: res.status, headers })
     })()
   }
