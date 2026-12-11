@@ -141,6 +141,21 @@ fork of `magpie-community/plugins` `packages/raccoon`（@magpie-community/openco
 
 测试：新增 `tests/audit-round8.test.mjs` 4 条（AD1–AD4），全套 **77/77** 通过；`node scripts/check.mjs` CHECK PASS。
 
+## 0.3.9 — 厂商领取形式改版兼容性核验（2026-12-11）
+
+官网每日积分领取形式改版（用户报告 + 前端实测确认）。扒官网 `/work/home` 全部 35 个 JS chunk 定位新领取状态机与端点：
+
+- **新形式**：`POST /api/web/points/v2/daily-claim/prepare`（body `{}`）→ `{claim_token, points}`；阿里云滑块验证码（`AliyunCaptcha.js`，popup 模式）产出 `captcha_param`；`POST /api/web/points/v2/daily-claim`（body `{claim_token, captcha_param}`，15s 超时）→ `{status:"claimed", granted_points, available_points}`。错误码 1000201 验证失败 / 1000202 验证服务不可用 / 1000203 凭证失效 / 1000204 已领取 / 1000206 处理中。
+- **结论：自动领取不可行**——`captcha_param` 必经，插件按 skill 铁律不代解验证码。插件现行设计（判定状态 → 报「待领取」+ 提示 + 卡片按钮开官网让用户点一下领）在新形式下**仍然正确**。
+- `setting_info.daily_point_claim` 形状未变（`enabled/status/points/business_date_timestamp`），`dailyClaimOf` 只认 `enabled+status`，新字段不影响判定；`business_date_timestamp` 与插件北京时间日切等价。
+- 实测：今日 300 分 15:20:56 人工领取到账（`daily_grant` 流水），`status="claimed"`；装机插件 `checkin()` 实返 `{outcome:"done", message:"今日每日积分已领取"}`，`usage()` 日池/积分窗口与流水一致。
+
+本版改动（精确性，非行为变更）：
+1. `CLAIM_PAGE` 与提示文案 URL 对齐官网 `https://xiaohuanxiong.com/work/home`（原 `/work` 经重定向到达，现直连）。
+2. 待领取提示与开页文案明确「滑块安全验证」步骤，与新形式一致。
+
+测试：新增 `tests/audit-round9.test.mjs` 4 条（AE1–AE4：claimable→captcha+滑块提示+/work/home、claimed 新字段→done、关闭开关认流水→done、dailyClaimOf 未知状态不假报），全套 **81/81** 通过；`node scripts/check.mjs` CHECK PASS。领取状态文件测试改道临时目录，不污染真实配置。
+
 ## 上游版本历史
 
 0.1.17 及更早见 [magpie-community/plugins](https://github.com/magpie-community/plugins) 与其 registry。

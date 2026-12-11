@@ -1506,8 +1506,8 @@ function isCheckinGrantBill(item, today) {
 // 报「今日已签到」——是假签到（审计 BUG-I）。插件不代过验证码，只提示 +
 // 在用量卡片上给一个打开网页版的按钮，让用户自己领。
 const DAILY_CLAIM_HINT =
-  "今日每日积分待领取：请在今天 24:00 前到小浣熊客户端或网页版（https://xiaohuanxiong.com/work）「资源用量 › 积分明细」点「每日积分领取」，完成验证后到账"
-const CLAIM_PAGE = "https://xiaohuanxiong.com/work"
+  "今日每日积分待领取：请在今天 24:00 前到小浣熊客户端或网页版（https://xiaohuanxiong.com/work/home）「资源用量 › 积分明细」点「每日积分领取」，完成滑块安全验证后到账"
+const CLAIM_PAGE = "https://xiaohuanxiong.com/work/home"
 const CLAIM_ACTION = {
   id: "daily-claim",
   label: "Claim daily credits",
@@ -1517,7 +1517,7 @@ const CLAIM_OPENED = {
   message:
     "Raccoon's web app is open in your browser. Signed in there as this account, press 「领取积分」 on the daily credits card, or 「每日积分领取」 under 「资源用量 › 积分明细」.",
   messages: {
-    zh: "已在浏览器打开小浣熊网页版。确认登录的是这个账号，在每日积分卡片上点「领取积分」，或到「资源用量 › 积分明细」点「每日积分领取」。",
+    zh: "已在浏览器打开小浣熊网页版。确认登录的是这个账号，在每日积分卡片上点「领取积分」，或到「资源用量 › 积分明细」点「每日积分领取」，按提示完成滑块安全验证即到账。",
     "zh-TW": "已在瀏覽器打開小浣熊網頁版。確認登入的是這個帳號，在每日積分卡片上點「领取积分」，或到「资源用量 › 积分明细」點「每日积分领取」。",
     ja: "ブラウザで小浣熊のウェブ版を開きました。このアカウントでログインしていることを確かめて、デイリーポイントのカードの「领取积分」か、「资源用量 › 积分明细」の「每日积分领取」を押してください。",
     de: "Raccoons Web-App ist im Browser geöffnet. Dort mit diesem Konto angemeldet, drücke 「领取积分」 auf der Karte der Tagespunkte oder 「每日积分领取」 unter 「资源用量 › 积分明细」.",
