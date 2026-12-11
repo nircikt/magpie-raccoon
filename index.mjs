@@ -1528,9 +1528,9 @@ const CLAIM_OPENED = {
     "Raccoon's web app is open in your browser. Signed in there as this account, press 「领取积分」 on the daily credits card, or 「每日积分领取」 under 「资源用量 › 积分明细」.",
   messages: {
     zh: "已在浏览器打开小浣熊网页版。确认登录的是这个账号，在每日积分卡片上点「领取积分」，或到「资源用量 › 积分明细」点「每日积分领取」，按提示完成滑块安全验证即到账。",
-    "zh-TW": "已在瀏覽器打開小浣熊網頁版。確認登入的是這個帳號，在每日積分卡片上點「领取积分」，或到「资源用量 › 积分明细」點「每日积分领取」。",
-    ja: "ブラウザで小浣熊のウェブ版を開きました。このアカウントでログインしていることを確かめて、デイリーポイントのカードの「领取积分」か、「资源用量 › 积分明细」の「每日积分领取」を押してください。",
-    de: "Raccoons Web-App ist im Browser geöffnet. Dort mit diesem Konto angemeldet, drücke 「领取积分」 auf der Karte der Tagespunkte oder 「每日积分领取」 unter 「资源用量 › 积分明细」.",
+    "zh-TW": "已在瀏覽器打開小浣熊網頁版。確認登入的是這個帳號，在每日積分卡片上點「领取积分」，或到「资源用量 › 积分明细」點「每日积分领取」，按提示完成滑塊安全驗證即到帳。",
+    ja: "ブラウザで小浣熊のウェブ版を開きました。このアカウントでログインしていることを確かめて、デイリーポイントのカードの「领取积分」か、「资源用量 › 积分明细」の「每日积分领取」を押し、スライダー認証を完了すると付与されます。",
+    de: "Raccoons Web-App ist im Browser geöffnet. Dort mit diesem Konto angemeldet, drücke 「领取积分」 auf der Karte der Tagespunkte oder 「每日积分领取」 unter 「资源用量 › 积分明细」 und schließe die Schieberegler-Prüfung ab; danach werden die Punkte gutgeschrieben.",
   },
 }
 const CHECKIN_RECHECK_MS = 30 * 60_000
@@ -2175,6 +2175,12 @@ export const RaccoonAuthPlugin = async ({ client, magpie } = {}) => {
             let res = null
             let attempt = 0
             let retried429 = 0
+            // 刷新尝试过但因瞬态原因失败（429/5xx/网络）：不能据此判账号失效。
+            // 否则有效凭据的用户被踢去重新登录，且宿主标 expired 后会停止续期
+            //（与 auth.refresh 的「只有终局 expired 才抛」同一条 skill A5/A6）。
+            let refreshTransient = false
+            // 循环外留用：出循环后算 signInState 要用（同 signInNow 的判据）
+            let authDead = false
 
             while (true) {
               const breaker = breakerCheck(accountKey)
@@ -2223,15 +2229,19 @@ export const RaccoonAuthPlugin = async ({ client, magpie } = {}) => {
                   const again = await sendOnce(a, attempt)
                   res.body?.cancel().catch(() => {})
                   res = await normalizeEnvelope(again)
-                } catch {}
+                } catch (e) {
+                  if (e?.signIn !== "expired") refreshTransient = true
+                }
               }
 
               // 账号被小浣熊临时限制（200109）：不本地重试，原样带厂商文案 +
               // Retry-After 10800，让 magpie 休息 3 小时（审计 BUG-E）。
-              // 401 判 expired 的前提是「凭据没换新过」：已经刷新成功拿到新
-              // token 仍被 401 拒绝，说明问题在上游/代理而不是登录态——标
-              // expired 会把有效凭据的用户踢去重新登录（第三轮自检 P1）。
-              const signInNow = res.status === 401 && !didRenew ? "expired" : didRenew ? "renewed" : "kept"
+              // 401 判 expired 的前提是「凭据没换新过」且「刷新不是因为瞬态原因
+              // 失败」：新 token 仍被 401 拒绝说明问题在上游/代理；刷新撞
+              // 429/5xx/断网同理。两者都不该把有效凭据的用户踢去重新登录
+              //（第三轮自检 P1；第十一轮：刷新瞬态失败不再算终局）。
+              authDead = res.status === 401 && !didRenew && !refreshTransient
+              const signInNow = authDead ? "expired" : didRenew ? "renewed" : "kept"
               const restricted = await restrictedAnswer(res, signInNow)
               if (restricted) {
                 breakerReset(accountKey)
@@ -2269,9 +2279,8 @@ export const RaccoonAuthPlugin = async ({ client, magpie } = {}) => {
               break
             }
 
-            // 同 signInNow：新 token 仍 401 → kept（上游/代理问题），不踢登录
-            const signInState =
-              res.status === 401 && !didRenew ? "expired" : didRenew && res.ok ? "renewed" : "kept"
+            // 同 signInNow：新 token 仍 401 → kept（上游/代理问题）；刷新瞬态失败 → kept
+            const signInState = authDead ? "expired" : didRenew && res.ok ? "renewed" : "kept"
             return rewriteSseModel(res, requestedModel, signInState, wantsStream)
           },
         }
@@ -2425,4 +2434,7 @@ export const _internal = {
   retryMax,
   chatTimeoutMs,
   nonStreamTimeoutMs,
+  CLAIM_OPENED,
+  DAILY_CLAIM_HINT,
+  CLAIM_PAGE,
 }

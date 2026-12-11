@@ -175,6 +175,25 @@ fork of `magpie-community/plugins` `packages/raccoon`（@magpie-community/openco
 
 测试：新增 `tests/audit-round10.test.mjs` 4 条（AF1 globalThis 共享态通则、AF2 不写低、AF3 换组重算、AF4 跨组返回 0），全套 **85/85** 通过，`node scripts/check.mjs` CHECK PASS。AF1–AF4 指向 0.3.9 装机副本时 0/4（复现），指向修复后 4/4。
 
+## 0.3.11 — 第十一轮全面自检：chat 链路误判 expired + 文案一致性（2026-12-11）
+
+第十一轮全量自检（登录三链路/刷新单飞/chat 重试与限流链/usage 缓存/领取状态机/resilience 全读/目录与 thinking 映射/账单/SSE 改写/第二入口/脚本与测试）。查出 2 处，全部修复：
+
+1. **chat 链路把「续期的瞬态失败」算成账号失效** —— `signInNow`/`signInState` 的判据原来是「401 且本轮没续期成功 → expired」。可 `currentAuth(...)` 的异常被 `catch {}` 吞掉，续期撞 500/429/断网时 `didRenew` 仍是 false，于是**有效凭据被标 expired**：用户被踢去重新登录，且宿主标 expired 后会停止续期（本文件 427–430 行自己记过这条实测）。`auth.refresh`（skill A5/A6）、loader 头部、`usage` 三处早已区分「终局 vs 瞬态」，chat 链路是唯一漏点。改为新增 `refreshTransient` 标记：只有「没有 refresh_token」或「刷新被厂商以 401/403 拒绝」才算 `authDead → expired`，其余保持 `kept`。
+2. **领取提示四语言不一致** —— 0.3.9 只给中文补了「滑块安全验证」步骤，`zh-TW`/`ja`/`de` 仍停在旧文案（用户按提示点进去会被验证码挡住却不知道要先过验证）。四语言补齐。
+
+实测对照（同一套 `tests/audit-round11.test.mjs`）：
+
+| 场景 | 0.3.10 | 0.3.11 |
+|---|---|---|
+| 401 + 刷新撞 500（瞬态） | **expired**（误踢） | kept |
+| 401 + 刷新撞 429（限流） | **expired**（误踢） | kept |
+| 401 + 刷新被厂商 401 拒（终局） | expired | expired |
+| 401 + 无 refresh_token | expired | expired |
+| 四语言领取提示含验证步骤 | 3/4 缺失 | 4/4 |
+
+测试：新增 `tests/audit-round11.test.mjs` 5 条（AG1–AG5），全套 **90/90** 通过，`node scripts/check.mjs` CHECK PASS。指向 0.3.10 装机副本时 AG1/AG2/AG5 红（复现），指向修复后 5/5；AG3/AG4 在旧版即通过，证明本次没有过度纠正。
+
 ## 上游版本历史
 
 0.1.17 及更早见 [magpie-community/plugins](https://github.com/magpie-community/plugins) 与其 registry。
