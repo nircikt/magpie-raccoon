@@ -477,3 +477,29 @@ retryAfter/backoff，无罪）、账单分页（v2 cursor + v1 退路，无罪�
 - 旧代码对照（`git archive HEAD` 0.4.9 到临时目录跑同一份测试）：**0 过 2 红**。
 - 复现（修前）：`parseCallbackInput("office-raccoon://auth/callback?code=ATTACKER", S)`
   返回 {code:"ATTACKER"}（放行）；`maskPhone(12位串)` 返回 mask 而非 ""。
+
+## 0.4.11 — SSE 空帧不再绕过 idle 看门狗、末帧补终止换行
+
+第二十轮全面自检。这一轮扫的是 **renewToken 全量**（single-flight + auth.lock +
+renewed 缓存，无罪）、**queryUsage/availablePoints**（账单过期回填/topBalance 水位，
+无罪）、claimState 首登结算、JWT 提取 helpers、thinking 映射（levelForEffort/
+applyThinkingLevel，无罪）、apiGetJson（复核无罪），在 **SSE 改写看门狗**找到 2 处。
+
+### 修（2 处，均在 rewriteSseModel）
+
+1. **空 data 帧绕过 idle 看门狗**（`sseFrameAlive`）
+   注释说「只有真正的 data: 帧才算上游还在干活；: keepalive 不续期」，判据却是
+   `lines.some(l => l.startsWith("data:"))`——空 `data:` 帧与 `data: [DONE]`
+   也续期。上游/代理 periodic 发空 data 帧当心跳，就能无限续期 idle 看门狗
+   （只剩 total 兜底，长回答挂死时迟迟不断）。提成纯函数 `sseFrameAlive(line)`：
+   只有非空、非 [DONE] 的 data 负载才续期；空帧/[DONE]/注释/空行一律不算。
+2. **abrupt close 末帧被客户端丢掉**（flush 终止换行）
+   上游突然关流时最后一行 `data: {…}` 可能没有结尾换行，flush 原样 enqueue
+   不补 \n\n。SSE 客户端按空行分帧，未终止的末帧被静默丢掉（最后一段回答丢失）。
+   现在 flush 对 data 行补 \n\n、其他行补 \n，末帧必被分派。
+
+### 实测
+
+- 单测：145 → **147**（新增 AR20-1…AR20-2），全绿；`scripts/check.mjs` CHECK PASS。
+- 旧代码对照（`git archive HEAD` 0.4.10 到临时目录跑同一份测试）：**0 过 2 红**。
+- 复现（修前）：无 sseFrameAlive 导出；单帧无换行流改写后结尾无 \n\n。

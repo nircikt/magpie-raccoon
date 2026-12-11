@@ -952,6 +952,15 @@ function streamTotalMs() {
   return Number.isFinite(n) && n >= 0 ? Math.floor(n) : 600_000
 }
 
+// 第二十轮：只有携带真实负载的 data 帧才算「上游还在干活」。空 data: 帧与
+// [DONE] 不是输出——旧判据 lines.some(l => l.startsWith("data:")) 把空 data:
+// 心跳也算进去，上游/代理 periodic 空帧就能无限续期 idle 看门狗（只剩 total 兜底）。
+function sseFrameAlive(line) {
+  if (!line.startsWith("data:")) return false
+  const d = line.slice(5).trim()
+  return d !== "" && d !== "[DONE]"
+}
+
 function rewriteSseModel(res, requestedModel, signInHeader, wantsStream = false, idleMsOverride) {
   const headers = new Headers(res.headers)
   headers.set("X-Magpie-Sign-In", signInHeader)
@@ -1078,14 +1087,20 @@ function rewriteSseModel(res, requestedModel, signInHeader, wantsStream = false,
         const lines = buf.split(/\r?\n/)
         buf = lines.pop() ?? ""
         if (!lines.length) return
-        if (lines.some((l) => l.startsWith("data:"))) armIdle()
+        if (lines.some(sseFrameAlive)) armIdle()
         controller.enqueue(enc.encode(lines.map(rewriteLine).join("\n") + "\n"))
       },
       flush(controller) {
         if (idleTimer) clearTimeout(idleTimer)
         if (totalTimer) clearTimeout(totalTimer)
         buf += dec.decode()
-        if (buf) controller.enqueue(enc.encode(rewriteLine(buf.replace(/\r$/, ""))))
+        const tail = buf.replace(/\r$/, "")
+        if (tail) {
+          const line = rewriteLine(tail)
+          // 第二十轮：上游 abrupt close 时最后一行 data 可能没有结尾换行。
+          // SSE 客户端按空行分帧，不补 \n\n 这最后一帧会被静默丢掉。
+          controller.enqueue(enc.encode(line.startsWith("data:") ? line + "\n\n" : line + "\n"))
+        }
       },
     }),
   )
@@ -2663,6 +2678,7 @@ export const _internal = {
   thinkingOf,
   parseCallbackInput,
   rewriteSseModel,
+  sseFrameAlive,
   streamIdleMs,
   streamTotalMs,
   beijingTodayKey,
