@@ -56,17 +56,34 @@ function normalizeToken(raw) {
 function accessToken() {
   if (process.env.RC_ACCESS_TOKEN) return normalizeToken(process.env.RC_ACCESS_TOKEN)
   const home = process.env.USERPROFILE || process.env.HOME || ""
-  const file = join(home, ".config/magpie/plugin-auth.json")
-  const all = JSON.parse(readFileSync(file, "utf8"))
+  const configDir = process.env.MAGPIE_CONFIG_DIR || join(home, ".config/magpie")
+  const file = join(configDir, "plugin-auth.json")
+  let all
+  try {
+    all = JSON.parse(readFileSync(file, "utf8"))
+  } catch (error) {
+    throw new Error(`读不到 magpie 账号库 ${file}：${error?.message ?? error}（可用 RC_ACCESS_TOKEN 直接给 token）`)
+  }
+  // 0.4.21：旧写法 `pick(all.raccoon ?? all)` 在账号库里没有 raccoon 时会掉进
+  // 回退分支，深度遍历**所有** provider 的记录并取第一条带 access 的 —— 那就可能是
+  // 别的站点的 access token，被当 Authorization 发给 xiaohuanxiong.com（凭据外泄）。
+  // 现在只在 raccoon 自己的槽（含 raccoon#多账号）里找，找不到就报错。
+  const slots = Object.entries(all ?? {}).filter(([key, value]) => {
+    if (!key.startsWith("raccoon")) return false
+    const record = Array.isArray(value) ? value[0] : value
+    return record && typeof record === "object"
+  })
   const pick = (v) => {
     if (!v || typeof v !== "object") return null
-    if (v.access) return v
+    if (typeof v.access === "string" && v.access.trim()) return v
     for (const k of Object.keys(v)) { const r = pick(v[k]); if (r) return r }
     return null
   }
-  const a = pick(all.raccoon ?? all)
-  if (!a?.access) throw new Error("找不到 raccoon 的 access token")
-  return normalizeToken(a.access)
+  for (const [, value] of slots) {
+    const candidate = Array.isArray(value) ? value.map(pick).find(Boolean) : pick(value)
+    if (candidate?.access) return normalizeToken(candidate.access)
+  }
+  throw new Error(`找不到 raccoon 的 access token（已检查 ${file} 里的 raccoon 账号槽）`)
 }
 
 // ---------- 浏览器 ----------
@@ -545,4 +562,4 @@ if (isMain) {
       process.exit(1)
     })
 }
-export { solveSlider, claim, trajectory, sweepStaleProfiles, normalizeToken, precheck, assertRuntime, precheckVerdict, claimVerdict, Cdp }
+export { solveSlider, claim, trajectory, sweepStaleProfiles, normalizeToken, accessToken, precheck, assertRuntime, precheckVerdict, claimVerdict, Cdp }

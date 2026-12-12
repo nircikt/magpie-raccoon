@@ -2,6 +2,30 @@
 
 fork of `magpie-community/plugins` `packages/raccoon`（@magpie-community/opencode-raccoon-auth）。
 
+## 0.4.21 — 2026-12-12
+
+**第二十轮自检：领取脚本不再把别的 provider 的 token 当 raccoon 凭据发出去。**
+
+`scripts/claim-captcha.mjs` 的 `accessToken()` 原写法：
+
+```js
+const a = pick(all.raccoon ?? all)
+```
+
+`all.raccoon` 不存在时（未登录、换了账号库、provider 改名）`?? all` 让它回退成
+**深度遍历整个 `plugin-auth.json`**，返回第一条带 `access` 的记录 —— 那是别的站点
+的 access token，随后被拼进 `Authorization` 发给 `https://xiaohuanxiong.com`。
+现象不是报错，而是「登录被判 401 + 另一站凭据已经出网」。
+
+现改为只在 raccoon 自己的槽里找（`raccoon` 与 `raccoon#<后缀>` 多账号），
+`access` 必须是非空字符串；取不到就报错并给出 `file` 路径与 `RC_ACCESS_TOKEN`
+出路；账号库读不到时不再是裸 ENOENT。顺带认 `MAGPIE_CONFIG_DIR`（原先写死
+`~/.config/magpie`，便携装机/多实例会读到空库再触发上面那条回退）。
+
+`tests/audit-round10.test.mjs` 6 条回归（R10-1..R10-6）。变异：把槽过滤改成
+`if (false) return false` → R10-1/R10-4 变红，恢复后全绿。
+全库 `node --test` 168/168，`scripts/check.mjs` CHECK PASS。
+
 ## 0.2.0 — 解限流层（2026-11-30）
 
 基于上游 0.1.17。修复原版「上游一限流就把 429/502 裸透传给宿主」的问题。

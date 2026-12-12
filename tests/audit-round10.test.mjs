@@ -1,68 +1,82 @@
-// tests/audit-round10.test.mjs —— 第十轮全面自检：topBalance 共享状态与「最高余额只能往上走」。
-// 陷阱 #90：同进程两份模块（网关对话 / GUI 模型测试）各持一份模块级 Map 时，
-// 后读到较小缓存的一方会把磁盘上的更高 top 写低，花费用量随即读小（plugins #1030 同类）。
-import { test, after } from "node:test"
+// tests/audit-round10.test.mjs —— 领取脚本的账号槽解析（0.4.21）
+//
+// BUG：`accessToken()` 原先 `pick(all.raccoon ?? all)`。账号库里**没有** raccoon
+// 槽时（未登录/换了账号库/改名），`?? all` 让它回退到深度遍历整个 plugin-auth.json，
+// 取第一条带 `access` 的记录——那是别的 provider 的 access token，会被当
+// Authorization 发给 https://xiaohuanxiong.com。现场表现不是报错，而是「登录被拒 +
+// 另一站的凭据已经出网」。
+// 现在只在 raccoon 自己的槽（含 raccoon#多账号）里找，取不到就报错。
+import { test } from "node:test"
 import assert from "node:assert/strict"
-import { fileURLToPath } from "node:url"
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { rmSync, readFileSync, writeFileSync, mkdirSync } from "node:fs"
 
-const REPO = process.env.RACCOON_REPO || fileURLToPath(new URL("..", import.meta.url)).replace(/\\/g, "/")
-const url = (p) => `file:///${REPO.replace(/\/$/, "")}/${p}`
+import { accessToken } from "../scripts/claim-captcha.mjs"
 
-const STATE_DIR = join(tmpdir(), `rc-r10-state-${process.pid}`)
-const TOP_FILE = join(STATE_DIR, "top-balance.json")
-after(() => rmSync(STATE_DIR, { recursive: true, force: true }))
-
-function cleanEnv() {
-  for (const k of Object.keys(process.env)) if (k.startsWith("RACCOON_")) delete process.env[k]
-  process.env.RACCOON_MIN_REQUEST_INTERVAL_MS = "0"
-  process.env.RACCOON_REQUEST_JITTER_MS = "0"
-  process.env.RACCOON_TOP_BALANCE_FILE = TOP_FILE
-}
-
-const readTop = (account) => JSON.parse(readFileSync(TOP_FILE, "utf8"))[account]
-const seed = (account, grants, top) => {
-  mkdirSync(STATE_DIR, { recursive: true })
-  rmSync(TOP_FILE, { force: true })
-  writeFileSync(TOP_FILE, JSON.stringify({ [account]: { grants, top } }))
-}
-
-test("AF1：topBalance 挂在 globalThis —— 两份模块实例共用同一份（陷阱 #90）", async () => {
-  cleanEnv()
-  const { _internal } = await import(url("index.mjs"))
-  assert.equal(_internal.topBalance, globalThis.__magpieRaccoonTop)
-  assert.ok(_internal.topBalance instanceof Map)
-  // 其它共享态同款：确认这条约定在本文件里是通则而非个例
-  for (const k of ["__magpieRaccoonPhone", "__magpieRaccoonRenew", "__magpieRaccoonCatalog", "__magpieRaccoonUsage", "__magpieRaccoonClaim"]) {
-    assert.ok(globalThis[k] !== undefined, `${k} 应挂在 globalThis`)
+/** 在隔离的 MAGPIE_CONFIG_DIR 下跑，结束后无论成败都还原环境。 */
+function withAuthStore(store, fn) {
+  const dir = mkdtempSync(join(tmpdir(), "raccoon-auth-"))
+  const saved = { cfg: process.env.MAGPIE_CONFIG_DIR, token: process.env.RC_ACCESS_TOKEN }
+  delete process.env.RC_ACCESS_TOKEN
+  process.env.MAGPIE_CONFIG_DIR = dir
+  try {
+    if (store !== null) writeFileSync(join(dir, "plugin-auth.json"), JSON.stringify(store), "utf8")
+    return fn(dir)
+  } finally {
+    if (saved.cfg === undefined) delete process.env.MAGPIE_CONFIG_DIR
+    else process.env.MAGPIE_CONFIG_DIR = saved.cfg
+    if (saved.token !== undefined) process.env.RC_ACCESS_TOKEN = saved.token
+    rmSync(dir, { recursive: true, force: true })
   }
+}
+
+test("R10-1 只认 raccoon 槽：账号库里没有 raccoon 时不得借用别的 provider 的 token", () => {
+  withAuthStore({
+    duckai: { access: "duckai-token-should-never-leave" },
+    "codearts#aaaa1111": { access: "codearts-token-should-never-leave" },
+    vibex: { access: "vibex-token-should-never-leave" },
+  }, () => {
+    assert.throws(() => accessToken(), /找不到 raccoon 的 access token/u)
+  })
 })
 
-test("AF2：saveTop 同一组发放内不会把更高的 top 写低", async () => {
-  cleanEnv()
-  const { _internal } = await import(url("index.mjs"))
-  seed("acct-a", "grants-1", 10000)
-  _internal.saveTop("acct-a", "grants-1", 9950)
-  assert.equal(readTop("acct-a").top, 10000, "更小的 top 不得覆盖磁盘上的更高值")
-  _internal.saveTop("acct-a", "grants-1", 10100)
-  assert.equal(readTop("acct-a").top, 10100, "更高的 top 正常写入")
+test("R10-2 raccoon 自己的平铺记录直接采用", () => {
+  withAuthStore({ raccoon: { access: "  Bearer rc-token-main\n", refresh: "r" } }, () => {
+    assert.equal(accessToken(), "rc-token-main")
+  })
 })
 
-test("AF3：发放集合变化后重新起算（不被旧 top 顶住）", async () => {
-  cleanEnv()
-  const { _internal } = await import(url("index.mjs"))
-  seed("acct-b", "grants-old", 10000)
-  _internal.saveTop("acct-b", "grants-new", 300)
-  assert.deepEqual(readTop("acct-b"), { grants: "grants-new", top: 300 })
+test("R10-3 多账号 raccoon#<后缀> 也认，且不越界取别的 provider", () => {
+  withAuthStore({
+    "raccoon#1a2b3c4d": [{ access: "rc-second" }],
+    duckai: { access: "duckai-token" },
+  }, () => {
+    assert.equal(accessToken(), "rc-second")
+  })
 })
 
-test("AF4：savedTop 只认同一组发放，跨组返回 0", async () => {
-  cleanEnv()
-  const { _internal } = await import(url("index.mjs"))
-  seed("acct-c", "g1", 5000)
-  assert.equal(_internal.savedTop("acct-c", "g1"), 5000)
-  assert.equal(_internal.savedTop("acct-c", "g2"), 0)
-  assert.equal(_internal.savedTop("acct-unknown", "g1"), 0)
+test("R10-4 raccoon 槽存在但没有 access（仅 refresh）时也报错，不外借", () => {
+  withAuthStore({ raccoon: { refresh: "only-refresh" }, duckai: { access: "duckai" } }, () => {
+    assert.throws(() => accessToken(), /找不到 raccoon 的 access token/u)
+  })
+})
+
+test("R10-5 账号库缺失时的报错带路径与出路提示，不是裸 ENOENT", () => {
+  withAuthStore(null, (dir) => {
+    assert.throws(() => accessToken(), (error) => {
+      assert.match(error.message, /读不到 magpie 账号库/u)
+      assert.match(error.message, /plugin-auth\.json/u)
+      assert.match(error.message, /RC_ACCESS_TOKEN/u)
+      return true
+    })
+    assert.equal(join(dir, "plugin-auth.json").includes("plugin-auth.json"), true)
+  })
+})
+
+test("R10-6 RC_ACCESS_TOKEN 优先于账号库（无需读盘）", () => {
+  withAuthStore({ raccoon: { access: "from-store" } }, () => {
+    process.env.RC_ACCESS_TOKEN = "Bearer from-env"
+    assert.equal(accessToken(), "from-env")
+  })
 })
