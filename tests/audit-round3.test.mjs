@@ -217,7 +217,7 @@ test("V：刷新 200 信封无 token 时只有精确失效码才标 expired", as
     [{ code: 200001, message: "登录已过期" }, "expired"],
     [{ code: 200003, message: "失效" }, "expired"],
     [{ code: 429001, message: "刷新太频繁" }, undefined],
-    [{ message: "奇��的空响应" }, undefined],
+    [{ message: "奇怪的空响应" }, undefined],
   ]
   try {
     for (const [payload, want] of cases) {

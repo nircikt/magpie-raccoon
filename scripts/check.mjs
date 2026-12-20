@@ -45,8 +45,37 @@ export function leaksOf(text) {
 /** 一个模块里的相对 import，解析成相对 ROOT 的路径（给「files 是否覆盖」用） */
 export function relativeImports(text, fromRel) {
   const out = []
-  for (const m of String(text).matchAll(/(?:from|import)\s*\(?\s*["'](\.[^"']+)["']/g)) {
-    out.push(relative(ROOT, resolve(dirname(join(ROOT, fromRel)), m[1])).replace(/\\/g, "/"))
+  // 去掉块注释：JSDoc 的 @type {import('../..').X} 是类型引用，不是运行时依赖
+  const code = String(text).replace(/\/\*[\s\S]*?\*\//g, "")
+  // 复核：随包 undici 是 CJS，大量 require('./lib/...')；旧正则只认 ESM 的
+  // from/import，漏掉的 require 文件即使不在 files 里也会 PASS。
+  for (const m of code.matchAll(/(?:from|import|require)\s*\(?\s*["'](\.[^"']+)["']/g)) {
+    let rel = relative(ROOT, resolve(dirname(join(ROOT, fromRel)), m[1])).replace(/\\/g, "/")
+    // Node 的 CJS/无扩展名相对导入（vendor/undici 内部大量使用）：解析到实际
+    // .js/.mjs/.cjs/.json 文件，或目录里的 index.*（require('./lib/web/fetch')）。
+    let abs = join(ROOT, rel)
+    if (!existsSync(abs)) {
+      for (const ext of [".js", ".mjs", ".cjs", ".json"]) {
+        if (existsSync(abs + ext)) {
+          rel += ext
+          abs += ext
+          break
+        }
+      }
+    }
+    if (existsSync(abs)) {
+      try {
+        if (statSync(abs).isDirectory()) {
+          for (const idx of ["index.js", "index.mjs", "index.cjs", "index.json"]) {
+            if (existsSync(join(abs, idx))) {
+              rel = rel.replace(/\/+$/, "") + "/" + idx
+              break
+            }
+          }
+        }
+      } catch {}
+    }
+    out.push(rel)
   }
   return out
 }
@@ -70,7 +99,7 @@ async function main() {
     const p = pkg[k]
     return typeof p === "string" && statSync(join(ROOT, p)).isFile()
   }) && statSync(join(ROOT, pkg.exports["."])).isFile())
-  ok("engines.node >= 20", String(pkg.engines?.node ?? "").includes("20"))
+  ok("engines.node >= 22（领取脚本需要内置 WebSocket）", String(pkg.engines?.node ?? "").includes("22"))
   ok("magpie.name 非空", typeof pkg.magpie?.name === "string" && pkg.magpie.name.length > 0)
   ok("magpie.icon 是 data URI", String(pkg.magpie?.icon ?? "").startsWith("data:image/"))
   ok("magpie.providers.raccoon.id === raccoon", pkg.magpie?.providers?.raccoon?.id === "raccoon")
@@ -113,7 +142,7 @@ async function main() {
 
   // ---- 4. 生产源码无本机路径 / 真 token（清单由 files 推导） ------------------
   const PROD = scanTargets(pkg)
-  ok(`扫描清单由 files 推导（${PROD.length} 个文件）`, PROD.length >= shipped.length, `PROD=${PROD.length} files=${shipped.length}`)
+  ok(`扫描清单由 files 推导（${PROD.length} 个文件）`, PROD.length >= shipped.filter((f) => SHIPPED_TEXT.test(f)).length, `PROD=${PROD.length} files=${shipped.length}`)
   for (const rel of PROD) {
     let text = ""
     try {
@@ -124,12 +153,79 @@ async function main() {
     const hits = leaksOf(text)
     ok(`${rel} 无本机路径/真 token`, hits.length === 0, hits.join(" + "))
   }
-  // tests 允许夹具假 JWT，但不允许本机路径
-  for (const f of readdirSync(join(ROOT, "tests"))) {
-    if (!f.endsWith(".mjs")) continue
-    const text = readFileSync(join(ROOT, "tests", f), "utf8")
-    ok(`tests/${f} 无本机路径`, !LOCAL_PATH.test(text))
+  // tests 允许夹具假 JWT，但不允许本机路径（F21：根目录 resilience.test.mjs 也扫）
+  const testFiles = [
+    ...readdirSync(join(ROOT, "tests")).filter((f) => f.endsWith(".mjs")).map((f) => `tests/${f}`),
+    "resilience.test.mjs",
+  ]
+  for (const rel of testFiles) {
+    const text = readFileSync(join(ROOT, rel), "utf8")
+    ok(`${rel} 无本机路径`, !LOCAL_PATH.test(text))
   }
+
+  // ---- 5. 编码门（F21）：全部随包文本 + 文档 + 测试不得含 U+FFFD / 裸控制字符 ----
+  const encTargets = [
+    ...PROD,
+    ...testFiles,
+    ...readdirSync(join(ROOT, "docs")).filter((f) => SHIPPED_TEXT.test(f)).map((f) => `docs/${f}`),
+    ...(existsSync(join(ROOT, ".github/workflows/ci.yml")) ? [".github/workflows/ci.yml"] : []),
+  ]
+  const badEnc = []
+  for (const rel of new Set(encTargets)) {
+    let text = ""
+    try {
+      text = readFileSync(join(ROOT, rel), "utf8")
+    } catch {
+      continue
+    }
+    for (const ch of text) {
+      const c = ch.codePointAt(0)
+      if (c === 0xfffd || (c < 0x20 && c !== 0x0a && c !== 0x0d && c !== 0x09)) {
+        badEnc.push(rel)
+        break
+      }
+    }
+  }
+  ok("无 U+FFFD / 裸控制字符（源码+文档+测试）", badEnc.length === 0, badEnc.join(", "))
+
+  // ---- 6. 名字与运行时（F20/F21） ----
+  const providerName = String(index._internal?.PROVIDER_NAME ?? "")
+  ok("magpie.name 以 PROVIDER_NAME 开头（插件名/提供商名同一品牌）", providerName.length > 0 && String(pkg.magpie?.name ?? "").startsWith(providerName), `magpie.name=${pkg.magpie?.name} PROVIDER_NAME=${providerName}`)
+  if (existsSync(join(ROOT, "registry-entry.json"))) {
+    const entry = JSON.parse(readFileSync(join(ROOT, "registry-entry.json"), "utf8"))
+    ok("registry-entry.json name === magpie.name", entry.name === pkg.magpie?.name, `entry=${entry.name}`)
+  }
+  const minNode = Number(/^(\d+)/.exec(String(pkg.engines?.node ?? "").replace(/^[^\d]*/, ""))?.[1] ?? 0)
+  ok("engines.node >= 22（领取脚本依赖内置 WebSocket）", minNode >= 22, `engines=${pkg.engines?.node}`)
+  const ci = existsSync(join(ROOT, ".github/workflows/ci.yml")) ? readFileSync(join(ROOT, ".github/workflows/ci.yml"), "utf8") : ""
+  ok("CI 存在且 node-version >= 22", /node-version:\s*(\d+)/.test(ci) && Number(/node-version:\s*(\d+)/.exec(ci)[1]) >= 22)
+
+  // ---- 7. 文档门（F18/F21） ----
+  const readme = readFileSync(join(ROOT, "README.md"), "utf8")
+  const slugOf = (h) =>
+    h
+      .trim()
+      .toLowerCase()
+      .replace(/<[^>]+>/g, "")
+      .replace(/[^\p{L}\p{N}\s_-]/gu, "")
+      .replace(/\s+/g, "-")
+  const anchors = new Set([...readme.matchAll(/^#{1,6}\s+(.+?)\s*#*\s*$/gm)].map((m) => slugOf(m[1])))
+  const localLinks = [...readme.matchAll(/\]\(#([^)]+)\)/g)].map((m) => m[1])
+  const deadAnchors = localLinks.filter((a) => !anchors.has(a))
+  ok("README 内部锚点全部可达", deadAnchors.length === 0, deadAnchors.join(", "))
+  const envRe = new RegExp("RAC" + "COON_[A-Z0-9_]+", "g")
+  const codeEnvs = new Set()
+  for (const rel of shipped.filter((f) => /\.(mjs|cjs|js)$/i.test(f))) {
+    const text = readFileSync(join(ROOT, rel), "utf8")
+    for (const m of text.matchAll(envRe)) codeEnvs.add(m[0])
+  }
+  const docEnvs = new Set([...readme.matchAll(envRe)].map((m) => m[0]))
+  const undocumented = [...codeEnvs].filter((k) => !docEnvs.has(k)).sort()
+  const phantom = [...docEnvs].filter((k) => !codeEnvs.has(k)).sort()
+  ok(`README 覆盖全部 ${codeEnvs.size} 个 RACCOON_* 环境变量（双向）`, undocumented.length === 0 && phantom.length === 0, `缺文档: ${undocumented.join(", ") || "-"}；文档有代码没有: ${phantom.join(", ") || "-"}`)
+  ok("README 记录每个插件选项 key", (plugin.auth?.options ?? []).every((o) => readme.includes(`\`${o.key}\``)))
+  ok("scripts/verify-release.mjs 存在（F19 发布七项门）", existsSync(join(ROOT, "scripts/verify-release.mjs")))
+  ok("ERROR-CODES.md 存在并随包发布", existsSync(join(ROOT, "ERROR-CODES.md")) && shipped.includes("ERROR-CODES.md"))
 
   console.log(fails === 0 ? "\nCHECK PASS" : `\nCHECK FAIL (${fails})`)
   return fails

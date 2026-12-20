@@ -23,7 +23,7 @@ async function internalOf() {
   return _internal
 }
 
-// v2 挂 + v1-income 挂，v1 全量页按 limit ���由
+// v2 挂 + v1-income 挂，v1 全量页按 limit 兜底，由升级页补全
 function billsFetch({ full1000, page5000 }) {
   return async (input) => {
     const u = String(input)

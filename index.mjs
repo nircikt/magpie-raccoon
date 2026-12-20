@@ -13,10 +13,11 @@
 import { createHash, randomUUID, randomBytes } from "node:crypto"
 import { createServer } from "node:http"
 import { spawn } from "node:child_process"
-import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs"
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs"
 import { homedir, release } from "node:os"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
+import { fetch as undiciFetch, ProxyAgent, Agent } from "./vendor/undici/index.js"
 import {
   pacingGate,
   breakerCheck,
@@ -34,8 +35,16 @@ import {
   busyResponse,
   withHeader,
   clarifyError,
+  billingExhaustedSaid,
+  billingCooldownMs,
+  holdAccount,
+  holdClear,
+  holdReasonOf,
+  readTextLimited,
+  withFileLock,
 } from "./resilience.mjs"
-import { slimChatBody } from "./src/body-slim.mjs"
+import { dedupeMessages, slimChatBody } from "./src/body-slim.mjs"
+import { FALLBACK_MODELS } from "./src/fallback-models.mjs"
 
 const PROVIDER_ID = "raccoon"
 const PROVIDER_NAME = "商汤小浣熊"
@@ -56,20 +65,252 @@ const CATALOG_TTL_MS = 10 * 60 * 1000
 // fork 原先当成普通 429：本地退避重试 3 次（白等 ~15s），再补一个 15s 的
 // Retry-After → magpie 15s 后再撞 → 限制继续（审计 BUG-E）。
 const RESTRICTED_CODE = 200109
-const RESTRICTED_REST_S = 3 * 3600
+// F16：厂商限制时长可配置（默认 3 小时）；F4：200113 短时限流与 200109 账号限制分开。
+const restrictedRestS = () => Math.max(1, Math.trunc(Number(envText("RACCOON_RESTRICTED_REST_S", String(3 * 3600))) || 3 * 3600))
+const rateLimitRestS = () => Math.max(1, Math.trunc(Number(envText("RACCOON_RATE_LIMIT_REST_S", "60")) || 60))
+const RATE_LIMIT_CODES = new Set([200113])
+
+function fmtRest(secs) {
+  if (secs % 3600 === 0) return `${secs / 3600} 小时`
+  if (secs % 60 === 0) return `${secs / 60} 分钟`
+  return `${secs} 秒`
+}
+
+// ---- 调试日志（F24） ---------------------------------------------------------
+// RACCOON_DEBUG=1/true/yes/on 时向 stderr 打结构化事件；只打事件名、账号哈希、
+// 状态码、等待毫秒等安全字段，token/Authorization/手机号等键名一律丢弃。
+function debugOn() {
+  const v = String(process.env.RACCOON_DEBUG ?? "").trim().toLowerCase()
+  return v === "1" || v === "true" || v === "yes" || v === "on"
+}
+function acctTag(accountKey) {
+  return createHash("sha256").update(String(accountKey ?? "")).digest("hex").slice(0, 8)
+}
+function dbg(event, fields = {}) {
+  if (!debugOn()) return
+  try {
+    const safe = {}
+    for (const [k, v] of Object.entries(fields)) {
+      if (/token|access|refresh|auth|cookie|secret|phone/i.test(k)) continue
+      safe[k] = v
+    }
+    console.error("[raccoon] " + JSON.stringify({ t: new Date().toISOString(), event, ...safe }))
+  } catch {}
+}
+
+// ---- 出网 fetch 层（F5） ------------------------------------------------------
+// 默认沿用宿主全局 fetch（Bun 会按 HTTPS_PROXY 环境变量走代理）。插件选项/环境变量
+// 可指定 proxy："direct"（绕过代理）或一个显式代理 URL。本地代理连接失败
+// （ECONNREFUSED proxyconnect）时，请求根本没出本机，自动用直连再试一次。
+const outbound = { impl: null, proxy: undefined }
+const nativeFetch = globalThis.fetch
+function resolveProxy(magpie, options) {
+  let raw = options?.proxy
+  if (raw === undefined) {
+    try {
+      raw = magpie?.option?.(PROVIDER_ID, "proxy")
+    } catch {}
+  }
+  if (raw === undefined || raw === null || raw === "") raw = process.env.RACCOON_PROXY
+  const s = String(raw ?? "").trim()
+  if (!s) return undefined
+  if (/^(direct|off|none|false|0)$/i.test(s)) return ""
+  return s
+}
+// 只认「本地/显式代理连不上」这一类（请求没出本机）。普通 ECONNRESET/超时是上游
+// 响应层问题，不能改直连重发（可能已计费），由 netRetryMax 那套保守逻辑处理。
+const PROXY_DOWN_RE = /proxyconnect|failed to connect to (?:the )?proxy|proxy.*(?:refused|unreachable|ECONNREFUSED)/i
+const LOCAL_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "::ffff:127.0.0.1"])
+// F5 复核：Node/undici 的 fetch 拒绝通常只在外层给 "TypeError: fetch failed"，
+// 真正的原因（ECONNREFUSED 127.0.0.1:9）在 e.cause 链里。旧判据只看 e.message，
+// 于是随包 ProxyAgent 走死代理时永远识别不出「本地代理没开」，直连回退形同虚设。
+// 这里把 cause 链拼起来，并且只把「代理端点本身被拒」当作回退依据：
+// 目标站点自己 ECONNREFUSED（地址/端口不是代理）绝不能重发。
+function errorChain(e) {
+  const out = []
+  const seen = new Set()
+  let cur = e
+  while (cur && out.length < 8 && !seen.has(cur)) {
+    seen.add(cur)
+    out.push(cur)
+    cur = cur.cause
+  }
+  return out
+}
+function proxyEndpoint(sel, input) {
+  let raw = sel
+  if (raw === undefined) {
+    raw = envProxyUrlFor(input)
+  }
+  if (!raw) return null
+  try {
+    const u = new URL(raw)
+    const host = u.hostname.replace(/^\[|\]$/g, "").toLowerCase()
+    const port = Number(u.port) || (u.protocol === "https:" ? 443 : 80)
+    return { port, hosts: LOCAL_HOSTS.has(host) ? LOCAL_HOSTS : new Set([host]) }
+  } catch {
+    return null
+  }
+}
+function noProxyMatches(host, port, noProxy) {
+  for (let p of String(noProxy ?? "").split(/[,\s]+/)) {
+    p = p.trim().toLowerCase()
+    if (!p) continue
+    if (p === "*") return true
+    p = p.replace(/^[a-z][a-z0-9+.-]*:\/\//, "")
+    let pPort = ""
+    if (p.startsWith("[")) {
+      const m = /^\[([^\]]+)\](?::(\d+))?$/.exec(p)
+      if (!m) continue
+      p = m[1]
+      pPort = m[2] ?? ""
+    } else if ((p.match(/:/g) || []).length === 1) {
+      const i = p.lastIndexOf(":")
+      if (/^\d+$/.test(p.slice(i + 1))) {
+        pPort = p.slice(i + 1)
+        p = p.slice(0, i)
+      }
+    }
+    if (pPort && String(port) !== pPort) continue
+    if (p.startsWith(".")) {
+      if (host === p.slice(1) || host.endsWith(p)) return true
+    } else if (host === p || host.endsWith("." + p)) return true
+  }
+  return false
+}
+// F5 复核：Node 22/24 的原生 fetch 默认不读 HTTP(S)_PROXY（除非显式开
+// NODE_USE_ENV_PROXY）；Bun 会读。这里在 Node 路按目标协议显式选环境代理，
+// 并遵守 NO_PROXY；globalThis.fetch 被测试/宿主替换时仍走替换后的实现。
+function envProxyUrlFor(input) {
+  let u
+  try {
+    u = new URL(typeof input === "string" ? input : input?.url || String(input))
+  } catch {
+    return ""
+  }
+  const env = process.env
+  const names =
+    u.protocol === "https:"
+      ? ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"]
+      : ["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]
+  let raw = ""
+  for (const name of names) {
+    const v = String(env[name] ?? "").trim()
+    if (v) {
+      raw = v
+      break
+    }
+  }
+  if (!raw) return ""
+  const host = u.hostname.replace(/^\[|\]$/g, "").toLowerCase()
+  const port = u.port || (u.protocol === "https:" ? "443" : "80")
+  if (noProxyMatches(host, port, env.NO_PROXY ?? env.no_proxy ?? "")) return ""
+  return raw
+}
+function isProxyDownError(e, sel, input) {
+  const nodes = errorChain(e)
+  const msg = nodes
+    .map((n) => [n?.code, n?.message, n?.address, n?.port].filter((v) => v !== undefined && v !== null && v !== "").join(" "))
+    .join(" | ")
+  if (!msg) return false
+  if (PROXY_DOWN_RE.test(msg)) return true
+  if (!/ECONNREFUSED/i.test(msg)) return false
+  const proxy = proxyEndpoint(sel, input)
+  if (!proxy) return false
+  const sameEndpoint = nodes.some(
+    (n) =>
+      String(n?.code ?? "").toUpperCase() === "ECONNREFUSED" &&
+      Number(n?.port) === proxy.port &&
+      proxy.hosts.has(String(n?.address ?? n?.hostname ?? "").toLowerCase()),
+  )
+  if (sameEndpoint) return true
+  const lower = msg.toLowerCase()
+  return [...proxy.hosts].some((h) => lower.includes(`${h}:${proxy.port}`))
+}
+// M3：Node 的全局 fetch 在进程启动时就固定了 dispatcher，运行期改 NODE_USE_ENV_PROXY
+// 或全局 dispatcher 都不保证生效且会污染宿主。这里用随包 vendor 的 undici 给每个请求
+// 显式指定 dispatcher：显式代理 → ProxyAgent；direct → 新建不读环境代理的 Agent。
+// Bun 原生认 init.proxy，继续走全局 fetch；注入的 options.fetch/magpie.fetch 优先。
+const dispatchers = new Map()
+function dispatcherFor(proxy) {
+  const key = proxy === "" ? "\u0000direct" : proxy
+  let d = dispatchers.get(key)
+  if (!d) {
+    d = proxy === "" ? new Agent() : new ProxyAgent(proxy)
+    if (dispatchers.size >= 32) dispatchers.delete(dispatchers.keys().next().value)
+    dispatchers.set(key, d)
+  }
+  return d
+}
+async function hostFetch(input, init = {}) {
+  const impl = outbound.impl
+  const sel = outbound.proxy
+  const call = (p) => {
+    if (impl) return impl(input, p === undefined ? init : { ...init, proxy: p })
+    if (p === undefined) {
+      if (typeof Bun === "undefined" && globalThis.fetch === nativeFetch) {
+        const envProxy = envProxyUrlFor(input)
+        if (envProxy) return undiciFetch(input, { ...init, dispatcher: dispatcherFor(envProxy) })
+      }
+      return globalThis.fetch(input, init)
+    }
+    if (typeof Bun !== "undefined") return globalThis.fetch(input, { ...init, proxy: p })
+    return undiciFetch(input, { ...init, dispatcher: dispatcherFor(p) })
+  }
+  try {
+    return await call(sel)
+  } catch (e) {
+    const msg = String(e?.message || e)
+    if (sel !== "" && isProxyDownError(e, sel, input)) {
+      // 代理连接失败 = 请求没有出本机，POST 重发安全；改直连再试一次
+      dbg("proxy_fallback_direct", { reason: msg.slice(0, 120) })
+      return await call("")
+    }
+    throw e
+  }
+}
+
+// F12：统一有界读取小 JSON 响应（手机号、续期结果、授权码换取等），超限视为读取失败。
+const SMALL_JSON_MAX = 64 * 1024
+async function readJsonLimited(res, maxBytes = SMALL_JSON_MAX, label = "接口响应", opts = {}) {
+  // 无流响应（测试替身 / 只实现 json() 的适配器）：走 json() 并做近似体积检查
+  if (!res || typeof res.body?.getReader !== "function") {
+    if (typeof res?.json === "function") {
+      const obj = await res.json()
+      if (Buffer.byteLength(JSON.stringify(obj ?? null)) > maxBytes) throw new Error(`商汤小浣熊${label}超过 ${maxBytes} 字节上限`)
+      return obj
+    }
+    throw new Error(`商汤小浣熊${label}不可读`)
+  }
+  const { text, truncated } = await readTextLimited(res, maxBytes, opts)
+  if (truncated) throw new Error(`商汤小浣熊${label}超过 ${maxBytes} 字节上限`)
+  return JSON.parse(text)
+}
 
 function restrictedSaid(payload, text) {
   if ([payload?.code, payload?.error?.code].some((c) => c != null && String(c).trim() === String(RESTRICTED_CODE))) return true
   // 第二十九轮：text 非字符串（null/数字/对象）不再抛——调用点今天恒为 res.text()
   // 字符串，这是防御深度。
-  return String(text ?? "").includes(`[${RESTRICTED_CODE}]`)
+  const t = String(text ?? "")
+  if (t.includes(`[${RESTRICTED_CODE}]`)) return true
+  // F8：厂商文案兜底。实测限制文案（usage.jsonl 11-25/26）不带 [200109]；
+  // 若响应体 code 不是 200109 或 HTTP 状态不是 429，只认数字码就会漏判，
+  // 把 3 小时账号限制当普通错误重试。文案只用于识别厂商的「账号受限」措辞。
+  const words = /异常调用|暂时受限|临时限制|模型调用功能已(?:暂时)?受限|账号已临时限制|非官方客户端/
+  return (
+    words.test(t) ||
+    (typeof payload?.message === "string" && words.test(payload.message)) ||
+    (typeof payload?.msg === "string" && words.test(payload.msg)) ||
+    (typeof payload?.error?.message === "string" && words.test(payload.error.message))
+  )
 }
 
 async function restrictedAnswer(res, signInState) {
-  if (res.status !== 429) return null
+  if (res.status !== 429 && res.status !== 400 && res.status !== 403) return null
   let text = ""
   try {
-    text = await res.clone().text()
+    // F12：限制响应体读取有界（最多 64KiB）
+    text = (await readTextLimited(res.clone(), 64 * 1024)).text
   } catch {
     return null
   }
@@ -80,10 +321,11 @@ async function restrictedAnswer(res, signInState) {
   if (!restrictedSaid(payload, text)) return null
   res.body?.cancel().catch(() => {})
   const said = vendorErrorText(payload, "") || text.trim().slice(0, 500) || "商汤小浣熊已临时限制这个账号"
-  const message = `${said}${said.includes(String(RESTRICTED_CODE)) ? "" : ` [${RESTRICTED_CODE}]`}（这个账号暂停使用 3 小时）`
+  const restS = restrictedRestS()
+  const message = `${said}${said.includes(String(RESTRICTED_CODE)) ? "" : ` [${RESTRICTED_CODE}]`}（这个账号暂停使用 ${fmtRest(restS)}）`
   return new Response(
-    JSON.stringify({ error: { message, type: "raccoon_restricted", code: RESTRICTED_CODE, resets_at: Math.ceil(Date.now() / 1000) + RESTRICTED_REST_S } }),
-    { status: 429, headers: { "Content-Type": "application/json", "Retry-After": String(RESTRICTED_REST_S), "X-Magpie-Sign-In": signInState } },
+    JSON.stringify({ error: { message, type: "raccoon_restricted", code: RESTRICTED_CODE, resets_at: Math.ceil(Date.now() / 1000) + restS } }),
+    { status: 429, headers: { "Content-Type": "application/json", "Retry-After": String(restS), "X-Magpie-Sign-In": signInState } },
   )
 }
 
@@ -92,13 +334,17 @@ async function restrictedAnswer(res, signInState) {
 // 错误信封会被当 200 成功透传：provider test 假 ✓、AI SDK 空回复、过期账号
 // 永远不被标记（skill A1/F3）。OpenAI 形状的成功体没有 code 字段，不受影响。
 const ENVELOPE_SUCCESS_CODES = new Set(["0", "200"])
-async function normalizeEnvelope(res) {
+async function normalizeEnvelope(res, { textPlain = true } = {}) {
   if (res.status !== 200) return res
   const ct = (res.headers.get("content-type") || "").toLowerCase()
-  if (!ct.includes("application/json")) return res
+  // F26：text/plain 的 200 信封也归一（厂商/网关有时不给 application/json）。
+  // 复核：流式请求若收到误标 text/plain 的 SSE/慢流，预读 64KiB 会把首帧卡到
+  // EOF/60s。loader 对流式请求传 textPlain:false；非流式与直接调用保持原行为。
+  if (!ct.includes("application/json") && !(textPlain && ct.includes("text/plain"))) return res
   let text = ""
   try {
-    text = await res.clone().text()
+    // F12：clone 读取有界；超限截断后 JSON.parse 失败 → 原响应不动
+    text = (await readTextLimited(res.clone(), 64 * 1024)).text
   } catch {
     return res
   }
@@ -118,12 +364,15 @@ async function normalizeEnvelope(res) {
   // 未知业务码 → 400 而不是 502：502 会被 classifyTransient 当瞬态错误
   // 白重试 3 次（确定性业务失败重试不会变好，还多撞上游 3 次）。
   // 与 marvis 3000100→400 同一先例（battle-tested M 章）。
-  const status = num === 200001 || num === 200003 ? 401 : num === RESTRICTED_CODE ? 429 : 400
+  // F4：200113 是短时限流（usage.jsonl 12-16 实测「短时间内使用量较高 [200113]」），
+  // 走 HTTP 200 信封时必须归一为 429（可退避、带 Retry-After），不能落成确定性 400。
+  const status = num === 200001 || num === 200003 ? 401 : num === RESTRICTED_CODE ? 429 : RATE_LIMIT_CODES.has(num) ? 429 : 400
   const message = vendorErrorText(payload, `code=${code}`)
   const headers = { "Content-Type": "application/json" }
   if (status === 401) headers["X-Magpie-Sign-In"] = "expired"
+  if (status === 429 && RATE_LIMIT_CODES.has(num)) headers["Retry-After"] = String(rateLimitRestS())
   return new Response(
-    JSON.stringify({ error: { message, type: status === 401 ? "authentication_error" : "api_error", code: num } }),
+    JSON.stringify({ error: { message, type: status === 401 ? "authentication_error" : RATE_LIMIT_CODES.has(num) ? "rate_limit_error" : "api_error", code: num } }),
     { status, headers },
   )
 }
@@ -137,7 +386,7 @@ const desktopHeaders = () => ({
   // 第二十二轮：版本与 chat 路径同源（CLIENT_APP_VERSION），旧硬编码 v1.0.0
   // 让 setting_info/claim/onboarding 这些 web API 调用冒充一个过时客户端，
   // 与精心维护的桌面端身份（BUG-G：非官方/过时头触发 200109）不一致。
-  "X-Client-Version": `v${CLIENT_APP_VERSION}`,
+  "X-Client-Version": `v${clientAppVersion()}`,
 })
 
 // ---- 桌面客户端的出网请求头 -------------------------------------------------
@@ -146,11 +395,17 @@ const desktopHeaders = () => ({
 // 桌面端 1.3.0 的内置 agent（openai-python 2.8.0）发请求；"检测到异常调用
 // 或非官方客户端访问"的限制码 200109 正是靠这些头判断的。这里只发桌面客户端
 // 自己那组头，会话/鉴权/追踪头随后单独加上，入站头只用来读会话 id。
-const CLIENT_APP_VERSION = "1.3.0"
-const CLIENT_PACKAGE = "@raccoon/office-desktop"
-const OPENAI_PYTHON = "2.8.0"
-const CPYTHON = "3.12.13"
-const READ_TIMEOUT_S = "1200.0"
+// F16：客户端指纹全部可被环境变量覆盖（厂商升级后只改配置，不必改代码）。
+// 调用时读取，改完对下一个请求生效。
+const envText = (name, fallback) => {
+  const v = String(process.env[name] ?? "").trim()
+  return v || fallback
+}
+const clientAppVersion = () => envText("RACCOON_CLIENT_VERSION", "1.3.0")
+const clientPackage = () => envText("RACCOON_CLIENT_PACKAGE", "@raccoon/office-desktop")
+const openaiPython = () => envText("RACCOON_OPENAI_PYTHON", "2.8.0")
+const cpythonVersion = () => envText("RACCOON_CPYTHON", "3.12.13")
+const readTimeoutS = () => envText("RACCOON_READ_TIMEOUT_S", "1200.0")
 
 const clientPlatformName = (plat = process.platform, arch = process.arch) => {
   const os = plat === "darwin" ? "macos" : plat === "win32" ? "windows" : plat === "linux" ? "linux" : "unknown"
@@ -181,19 +436,19 @@ function clientChatHeaders(plat = process.platform, arch = process.arch) {
   const h = {
     Accept: "application/json",
     "Content-Type": "application/json",
-    "User-Agent": `AsyncOpenAI/Python ${OPENAI_PYTHON}`,
+    "User-Agent": `AsyncOpenAI/Python ${openaiPython()}`,
     "X-Stainless-Lang": "python",
-    "X-Stainless-Package-Version": OPENAI_PYTHON,
+    "X-Stainless-Package-Version": openaiPython(),
     "X-Stainless-OS": stainlessOS(plat),
     "X-Stainless-Arch": stainlessArch(arch),
     "X-Stainless-Runtime": "CPython",
-    "X-Stainless-Runtime-Version": CPYTHON,
+    "X-Stainless-Runtime-Version": cpythonVersion(),
     "X-Stainless-Async": "async:asyncio",
     "x-stainless-retry-count": "0",
-    "x-stainless-read-timeout": READ_TIMEOUT_S,
-    "x-client-name": CLIENT_PACKAGE,
+    "x-stainless-read-timeout": readTimeoutS(),
+    "x-client-name": clientPackage(),
     "x-client-platform": clientPlatformName(plat, arch),
-    "x-client-version": `v${CLIENT_APP_VERSION}`,
+    "x-client-version": `v${clientAppVersion()}`,
     "x-client-channel": "official",
   }
   const os = systemVersion(plat)
@@ -201,25 +456,8 @@ function clientChatHeaders(plat = process.platform, arch = process.arch) {
   return h
 }
 
-// 静态兜底 = 2026-12-10 23:00 真实 /model_catalog 全量 + 逐个 POST 200 验证。
-// 旧表里的 raccoon-8c4485 / sn-kimi-k3 / sn-deepseek-v4-1-flash /
-// raccoon-chat-ml-5-5 实测全是 400 {"code":100004,"message":"param model unsupport"}：
-// catalog 正常时看不见，catalog 一挂回退就会给用户几个必失败的模型（审计 BUG-B）。
-const FALLBACK_MODELS = [
-  // 客户端内部模型（visible:false 但 chat 200，办公/代码/图像）
-  { id: "raccoon-090dd3", name: "Raccoon-Work", context: 1_000_000, output: 100_000, images: true, reasoning: true, rate: 1, free: false },
-  { id: "raccoon-19b265", name: "Raccoon-Work-A", context: 1_000_000, output: 100_000, images: false, reasoning: true, rate: 1, free: false },
-  { id: "raccoon-405a1c", name: "Raccoon-Work-B", context: 1_000_000, output: 100_000, images: false, reasoning: true, rate: 1, free: false },
-  // 可见 8 个
-  { id: "sn-sensenova-6-8-flash", name: "SenseNova-6.8-Flash", context: 256_000, output: 63_999, images: true, reasoning: true, rate: 0, rateWas: 0.5, free: true },
-  { id: "sn-sensenova-6-8-flash-lite", name: "SenseNova-6.8-Flash-Lite", context: 256_000, output: 63_999, images: true, reasoning: true, rate: 0, rateWas: 0.5, free: true },
-  { id: "sn-qwen4-max", name: "Qwen4-Max", context: 1_000_000, output: 100_000, images: true, reasoning: true, rate: 0.75, free: false },
-  { id: "sn-minimax-m4", name: "MiniMax-M4", context: 1_000_000, output: 262_144, images: true, reasoning: true, rate: 0.8, rateWas: 1, free: false },
-  { id: "sn-glm-5-3", name: "GLM-5.3", context: 1_000_000, output: 100_000, images: false, reasoning: true, rate: 0.75, free: false },
-  { id: "sn-kimi-k3-1-pro", name: "Kimi-K3.1-Pro", context: 1_000_000, output: 100_000, images: true, reasoning: true, rate: 1, free: false },
-  { id: "sn-glm-5-3-flash", name: "GLM-5.3-Flash", context: 1_000_000, output: 100_000, images: true, reasoning: true, rate: 0.2, free: false },
-  { id: "sn-deepseek-v4-1-flash-1017", name: "DeepSeek-V4.1-Flash-1017", context: 1_000_000, output: 100_000, images: true, reasoning: true, rate: 0.25, free: false },
-]
+// 静态兜底表已移到 src/fallback-models.mjs（F17）：2026-12-20 活体目录快照，
+// 由 scripts/sync-fallback.mjs --check 对照活体目录；目录正常时始终用活体。
 
 // ---- JWT helpers ------------------------------------------------------------
 
@@ -326,12 +564,12 @@ async function accountPhoneOf(access) {
   const hit = phoneByToken.get(token)
   if (hit && Date.now() - hit.at < PHONE_TTL_MS) return hit.phone
   try {
-    const res = await fetch(`${mainOrigin()}/api/web/auth/v1/user_info`, {
+    const res = await hostFetch(`${mainOrigin()}/api/web/auth/v1/user_info`, {
       headers: { Accept: "application/json", Authorization: "Bearer " + token },
       signal: AbortSignal.timeout(15_000),
     })
     if (!res.ok) return ""
-    const payload = await res.json().catch(() => null)
+    const payload = await readJsonLimited(res, SMALL_JSON_MAX, "手机号接口").catch(() => null)
     const phone = maskPhone(payload?.data?.phone)
     if (phone) {
       evictPhoneCache(phoneByToken)
@@ -431,13 +669,14 @@ const renewing = renewState.renewing
 const renewed = renewState.renewed
 
 async function callRefreshApi(refreshToken) {
-  const res = await fetch(`${authBase()}/refresh`, {
+  const res = await hostFetch(`${authBase()}/refresh`, {
     method: "POST",
     headers: { "Content-Type": "application/json", Accept: "application/json" },
     body: JSON.stringify({ refresh_token: refreshToken }),
     signal: AbortSignal.timeout(30_000),
   })
-  const text = await res.text()
+  // F12：续期响应有界读取（64KiB）
+  const { text } = await readTextLimited(res, SMALL_JSON_MAX)
   let payload = {}
   try {
     payload = JSON.parse(text) ?? {}
@@ -493,7 +732,7 @@ async function renewToken(a, save, client) {
       }
       if (typeof client?.auth?.lock === "function") await client.auth.lock({ path: { id: PROVIDER_ID } }, run)
       else await run()
-      renewed.set(key, { next, at: Date.now() })
+      mapSetCapped(renewed, key, { next, at: Date.now() }, 256)
       return next
     })().finally(() => renewing.delete(key))
     renewing.set(key, r)
@@ -736,6 +975,49 @@ function applyThinkingLevel(bodyText, thinking) {
   return changed ? JSON.stringify(body) : null
 }
 
+// F23：一次 parse / 一次 stringify 同时完成「思考档位改写 + 无损去重」。
+// 旧 loader 依次调用 applyThinkingLevel 与 slimChatBody，大请求体（带图常见
+// 60–300KB+）每轮被完整解析、序列化两遍。两个纯函数保留供既有测试与外部调用；
+// loader 走这里。语义与两次调用逐字节一致（无改动返回 null，调用方原样转发）。
+function shapeChatBody(bodyText, thinking, dedupe = false, minBytes = 1024) {
+  if (typeof bodyText !== "string" || !bodyText.trim()) return null
+  let body
+  try {
+    body = JSON.parse(bodyText)
+  } catch {
+    return null
+  }
+  if (!body || typeof body !== "object" || Array.isArray(body)) return null
+  let changed = false
+  if (thinking && levelsOf(thinking).length) {
+    const level = levelForEffort(body.reasoning_effort, thinking)
+    if (level === "off") {
+      if ("raccoon_thinking_level" in body) {
+        delete body.raccoon_thinking_level
+        changed = true
+      }
+    } else if (level && body.raccoon_thinking_level !== level) {
+      body.raccoon_thinking_level = level
+      changed = true
+    }
+    if ("reasoning_effort" in body) {
+      delete body.reasoning_effort
+      changed = true
+    }
+  }
+  if (dedupe && Array.isArray(body.messages) && body.messages.length >= 2) {
+    const bytes = typeof Buffer !== "undefined" ? Buffer.byteLength(bodyText, "utf8") : new TextEncoder().encode(bodyText).length
+    if (bytes >= minBytes) {
+      const deduped = dedupeMessages(body.messages)
+      if (deduped !== body.messages) {
+        body.messages = deduped
+        changed = true
+      }
+    }
+  }
+  return changed ? JSON.stringify(body) : null
+}
+
 // variantsFor is the level picker a client reads: an effort name, or off, mapped
 // to the field the vendor wants.
 function variantsFor(thinking) {
@@ -779,17 +1061,24 @@ function parseCatalog(payload) {
       const displayName = baseName
       const tags = (Array.isArray(entry?.tags) ? entry.tags : []).map((t) => String(t ?? "").trim().toLowerCase()).filter(Boolean)
       const images = tags.some((t) => t === "vision" || t === "image" || t === "image-understanding")
-      const context = Math.floor(numOf(entry?.context_window ?? entry?.contextWindow ?? entry?.params?.context_window ?? entry?.params?.contextWindow) || 200_000)
-      const output = Math.floor(numOf(entry?.max_tokens ?? entry?.maxTokens ?? entry?.params?.max_tokens ?? entry?.params?.maxTokens) || 64_000)
+      // F17：目录没报 context/output 时不再凭空补 200000/64000——省略该字段，
+      // 由宿主按「未知」处理，避免对外宣称一个未经厂商声明的上限。
+      const ctxRaw = numOf(entry?.context_window ?? entry?.contextWindow ?? entry?.params?.context_window ?? entry?.params?.contextWindow)
+      const outRaw = numOf(entry?.max_tokens ?? entry?.maxTokens ?? entry?.params?.max_tokens ?? entry?.params?.maxTokens)
+      const context = ctxRaw !== undefined ? Math.floor(ctxRaw) : undefined
+      const output = outRaw !== undefined ? Math.floor(outRaw) : undefined
       const baseRate = numOf(entry?.billing_multiplier)
       const effRate = numOf(entry?.billing_effective_multiplier)
-      const rate = effRate ?? baseRate
       // free 只认厂商声明（skill §5：不是 rate===0）。catalog 实测带
       // billing_status: normal / discount / limited_free（2026-12-11，11 模型
       // 全有该字段）。有声明就用声明；老版本 catalog 没这字段才退回倍率判据。
       const billingStatus = String(entry?.billing_status ?? "").trim().toLowerCase()
+      let rate = effRate ?? baseRate
       const free = billingStatus ? billingStatus === "limited_free" || billingStatus === "free" : rate === 0
-      const rateWas = baseRate !== undefined && effRate !== undefined && effRate < baseRate ? baseRate : undefined
+      // F17：厂商声明 free 但没给 effective 倍率时，按活动实际倍率 0 计
+      //（否则会出现 free=true 且 rate=0.5 的自相矛盾卡片）。
+      if (free && effRate === undefined && rate !== undefined && rate > 0) rate = 0
+      const rateWas = baseRate !== undefined && rate !== undefined && rate < baseRate ? baseRate : undefined
       // 活动限免（厂商声明 limited_free、原倍率 >0）在卡片名上标出来
       const limitedFree = free && baseRate !== undefined && baseRate > 0
       const label = limitedFree ? `${baseName}（限免）` : baseName
@@ -803,8 +1092,8 @@ function parseCatalog(payload) {
       out.push({
         id,
         name: label,
-        context,
-        output,
+        ...(context !== undefined ? { context } : {}),
+        ...(output !== undefined ? { output } : {}),
         images,
         reasoning: declaresThinking ? thinking?.supported === true : true,
         ...(thinking ? { thinking } : {}),
@@ -834,12 +1123,13 @@ async function fetchLiveModels(token) {
   const task = (async () => {
     const headers = { Accept: "application/json" }
     if (token) headers.Authorization = "Bearer " + stripBearer(token)
-    const res = await fetch(`${base}/model_catalog`, {
+    const res = await hostFetch(`${base}/model_catalog`, {
       headers,
       signal: AbortSignal.timeout(10_000),
     })
     if (!res.ok) throw new Error(`HTTP ${res.status}`)
-    const payload = await res.json()
+    // F12：目录响应有界读取（2MiB）
+    const payload = await readJsonLimited(res, 2 * 1024 * 1024, "模型目录", { idleMs: 10000, totalMs: 30000 })
     const models = parseCatalog(payload)
     if (!models.length) throw new Error("empty catalog")
     Object.assign(catalogCache, { origin: base, models, at: Date.now() })
@@ -926,7 +1216,8 @@ function runtimeModel(provider, m) {
     headers: {},
     options: {},
     cost: { input: 0, output: 0, cache: { read: 0, write: 0 } },
-    limit: { context: m.context ?? 0, output: m.output ?? 0 },
+    // F17：目录没报的上限不再写成 0（0 会被当「零上下文」）；缺哪项省略哪项
+    limit: { ...(m.context != null ? { context: m.context } : {}), ...(m.output != null ? { output: m.output } : {}) },
     capabilities: {
       temperature: true,
       reasoning: !!m.reasoning,
@@ -979,7 +1270,14 @@ function sseFrameAlive(line) {
 
 function rewriteSseModel(res, requestedModel, signInHeader, wantsStream = false, idleMsOverride) {
   const headers = new Headers(res.headers)
-  headers.set("X-Magpie-Sign-In", signInHeader)
+  // F6：不把厂商信封明确给出的 expired 降级成 kept/renewed。normalizeEnvelope 对
+  // 200+200001/200003 已经写了 X-Magpie-Sign-In: expired；loader 的 signInState
+  // 在「刷新成功后仍被 200001 拒绝」时按 P6 只敢给 kept，旧代码无条件 set 会把
+  // 权威 expired 覆盖掉，死号永远不被标过期。只保留这一种升级方向。
+  const priorSignIn = String(headers.get("X-Magpie-Sign-In") || "").toLowerCase()
+  if (!(priorSignIn === "expired" && String(signInHeader || "").toLowerCase() !== "expired")) {
+    headers.set("X-Magpie-Sign-In", signInHeader)
+  }
   const ct = (headers.get("content-type") || "").toLowerCase()
   const isJson = ct.includes("application/json")
   const isSse = ct.includes("text/event-stream")
@@ -988,7 +1286,9 @@ function rewriteSseModel(res, requestedModel, signInHeader, wantsStream = false,
   // 原样回 JSON 会被当成空回复（skill C1）。折成单帧 SSE + [DONE]。
   if (wantsStream && isJson && res.status < 400) {
     return (async () => {
-      const text = await res.text()
+      // F12：非流式 JSON → SSE 的响应体有界读取（32MiB）
+      const { text, truncated } = await readTextLimited(res, 32 * 1024 * 1024, { idleMs: 20000, totalMs: 120000 })
+      if (truncated) return busyResponse(502, "商汤小浣熊上游非流式响应体超过 32MiB 上限，已拒绝改写为流式", { "X-Magpie-Sign-In": signInHeader || "kept" })
       // res.text() 已解压，重建 body 必须连带删掉 content-encoding
       headers.delete("content-length")
       headers.delete("content-encoding")
@@ -1030,7 +1330,9 @@ function rewriteSseModel(res, requestedModel, signInHeader, wantsStream = false,
   }
   if (isJson) {
     return (async () => {
-      const text = await res.text()
+      // F12：JSON 模型名改写响应体有界读取（32MiB）
+      const { text, truncated } = await readTextLimited(res, 32 * 1024 * 1024, { idleMs: 20000, totalMs: 120000 })
+      if (truncated) return busyResponse(502, "商汤小浣熊上游 JSON 响应体超过 32MiB 上限，已拒绝改写", { "X-Magpie-Sign-In": signInHeader || "kept" })
       // res.text() 已解压：只要重建了 body，原压缩标记就失效。旧代码只在
       // 「JSON 里有 model 字段」时删它，没有 model 的错误信封会带着
       // content-encoding: gzip 发明文（审计 BUG-C）。
@@ -1051,8 +1353,12 @@ function rewriteSseModel(res, requestedModel, signInHeader, wantsStream = false,
   }
   const dec = new TextDecoder()
   const enc = new TextEncoder()
+  const byteLen = (s) => (typeof Buffer !== "undefined" ? Buffer.byteLength(s, "utf8") : enc.encode(s).length)
   const idleMs = Number.isFinite(idleMsOverride) ? Math.max(0, Math.floor(idleMsOverride)) : streamIdleMs()
   const totalMs = streamTotalMs()
+  // F13：单行 carry 上限（默认 1MiB）。上游发一条永不换行的超长行时，旧代码的
+  // buf 会无限增长；超过上限直接以错误帧结束流并取消上游 reader。
+  const carryMax = Math.max(1, Math.trunc(Number(envText("RACCOON_SSE_CARRY_MAX", String(1024 * 1024))) || 1024 * 1024))
   let buf = ""
   let idleTimer = null
   let totalTimer = null
@@ -1118,6 +1424,13 @@ function rewriteSseModel(res, requestedModel, signInHeader, wantsStream = false,
         buf += dec.decode(chunk, { stream: true })
         const lines = buf.split(/\r?\n/)
         buf = lines.pop() ?? ""
+        // F13 复核：上限必须覆盖「这一块刚好把该行补完并带换行」的完整行，
+        // 不能只查 split 后残留的 carry（否则同一 chunk 内超长行直接放行）；
+        // 按 UTF-8 字节计，与 1MiB 上限/文案一致。
+        if (byteLen(buf) > carryMax || lines.some((line) => byteLen(line) > carryMax)) {
+          kill(`商汤小浣熊上游 SSE 单行超过 ${carryMax} 字节上限，已中断本次回答`)
+          return
+        }
         if (!lines.length) return
         if (lines.some(sseFrameAlive)) armIdle()
         controller.enqueue(enc.encode(lines.map(rewriteLine).join("\n") + "\n"))
@@ -1144,7 +1457,7 @@ function rewriteSseModel(res, requestedModel, signInHeader, wantsStream = false,
 // ---- Usage, Check-in & Onboarding -------------------------------------------
 
 async function apiGetJson(path, token, extraHeaders = {}, method = "GET") {
-  const res = await fetch(`${mainOrigin()}${path}`, {
+  const res = await hostFetch(`${mainOrigin()}${path}`, {
     method,
     headers: {
       Accept: "application/json",
@@ -1153,7 +1466,13 @@ async function apiGetJson(path, token, extraHeaders = {}, method = "GET") {
     },
     signal: AbortSignal.timeout(20_000),
   })
-  const text = await res.text()
+  // F12：接口 JSON 有界读取（8MiB；超限直接报错，不把插件进程内存拖高）
+  const { text, truncated } = await readTextLimited(res, 8 * 1024 * 1024, { idleMs: 15000, totalMs: 60000 })
+  if (truncated) {
+    const err = new Error("商汤小浣熊接口响应体超过 8MiB 上限")
+    err.status = 502
+    throw err
+  }
   let payload = {}
   try {
     payload = JSON.parse(text) ?? {}
@@ -1364,25 +1683,34 @@ function savedTop(account, grants) {
   return e?.grants === grants && Number.isFinite(n) && n > 0 ? n : 0
 }
 
+// F11/F25：跨进程文件锁统一由 resilience.mjs 提供（withFileLock），
+// topBalance / 待领状态 / 冷却落盘共用同一把锁实现。
+
 // saveTop writes through a temp file and a rename, so a host reading it
 // mid-write never sees half of it. A failed write keeps the memory copy.
+// F11：整个「读盘 → 取较大值 → 写盘」在跨进程锁内完成，保证同一组发放下
+// 磁盘上的最高水位只升不降（并发写入不再回退）。
 function saveTop(account, grants, top) {
   try {
     const file = topBalanceFile()
-    const all = readTops()
-    // 「最高余额」只能往上走：同一组发放下，别的宿主进程（或另一份模块）刚写过
-    // 一个更高的 top 时，写回一个更小的值会把最高水位抹掉，花费用量随即读小
-    // （plugins #1030 那类「花费用量又变 0」）。同组发放取两者的较大值。
-    const prev = all[account]
-    const kept = prev?.grants === grants ? Number(prev?.top) : NaN
-    const next = Number.isFinite(kept) && kept > 0 ? Math.max(kept, top) : top
-    if (prev?.grants === grants && prev?.top === next) return
-    all[account] = { grants, top: next }
-    mkdirSync(dirname(file), { recursive: true })
-    const tmp = `${file}.${process.pid}.tmp`
-    writeFileSync(tmp, JSON.stringify(all))
-    renameSync(tmp, file)
-  } catch {}
+    const r = withFileLock(file, () => {
+      const all = readTops()
+      // 「最高余额」只能往上走：同一组发放下，别的宿主进程（或另一份模块）刚写过
+      // 一个更高的 top 时，写回一个更小的值会把最高水位抹掉，花费用量随即读小
+      // （plugins #1030 那类「花费用量又变 0」）。同组发放取两者的较大值。
+      const prev = all[account]
+      const kept = prev?.grants === grants ? Number(prev?.top) : NaN
+      const next = Number.isFinite(kept) && kept > 0 ? Math.max(kept, top) : top
+      if (prev?.grants === grants && prev?.top === next) return
+      all[account] = { grants, top: next }
+      const tmp = `${file}.${process.pid}.${Math.random().toString(36).slice(2, 8)}.tmp`
+      writeFileSync(tmp, JSON.stringify(all))
+      renameSync(tmp, file)
+    })
+    return r.ok
+  } catch {
+    return false
+  }
 }
 
 // The daily pool: 300 credits granted per day, each slice lasting 7 days, so
@@ -1401,6 +1729,8 @@ async function queryUsage(token, account = "") {
   ])
 
   const avail = pool.avail
+  // F26：无名账号不再共用空字符串键（topBalance / savedTop 会串号）；退回 token 哈希。
+  const acctKey = account || "tok:" + createHash("sha256").update(String(token ?? "")).digest("hex").slice(0, 16)
 
   // entitlement_info answers 403 too (plugins #520): an unread plan is
   // left unsaid, not read as Free.
@@ -1471,12 +1801,12 @@ async function queryUsage(token, account = "") {
   // balance-only: the bills don't explain it.
   if (grantedFromBills > 0 && avail > grantedFromBills && avail - grantedFromBills <= avail / 10) {
     const grants = createHash("sha256").update(grantKeys.sort().join("\n")).digest("hex")
-    const key = `${account}\n${grants}`
+    const key = `${acctKey}\n${grants}`
     // 每次都把磁盘上的 top 一并读进来：另一份模块实例/宿主进程可能已经见过
     // 更高的余额，只认本进程缓存会把那一截丢掉。
-    const top = Math.max(avail, topBalance.get(key) ?? 0, savedTop(account, grants))
-    topBalance.set(key, top)
-    saveTop(account, grants, top)
+    const top = Math.max(avail, topBalance.get(key) ?? 0, savedTop(acctKey, grants))
+    mapSetCapped(topBalance, key, top, 2048)
+    saveTop(acctKey, grants, top)
     grantedFromBills = top
   }
   const runsOutAt = soonestExpMs ? isoDateOrNull(soonestExpMs) : null
@@ -1491,6 +1821,7 @@ async function queryUsage(token, account = "") {
   // daily_points (the setting_info fallback), the aggregate stays the only
   // window and keeps its routing weight - nothing is left unweighed.
   const windows = []
+  let dailyPct = null
   // A pool of 0 shows nothing: the account may have no daily grants at all,
   // and a "2,100 / 2,100 used" line would read the whole account as spent.
   // Credits then keeps its routing weight.
@@ -1500,12 +1831,15 @@ async function queryUsage(token, account = "") {
     // says is left or than the unexpired daily grants in bills already add up
     // to - so a larger grant schedule reads as "0% used" instead of a negative
     // one, and the percentage stays honest.
-    const limit = Math.max(DAILY_POOL_CAP, dailyRemain, dailyUnexpired)
+    // F2：厂商/账单能证明的实际发放总额优先（dailyUnexpired 是未过期的 daily_grant
+    // 账单之和）；账单读不到（dailyUnexpired=0）才退回 300/天 × 7 天的理论上限。
+    const limit = dailyUnexpired > 0 ? Math.max(dailyRemain, dailyUnexpired) : Math.max(DAILY_POOL_CAP, dailyRemain)
     const usedPts = Math.max(0, limit - dailyRemain)
+    dailyPct = limit > 0 ? (100 * usedPts) / limit : 0
     const dailySoonestAt = dailySoonestMs ? isoDateOrNull(dailySoonestMs) : null
     windows.push({
       name: "Daily pool",
-      used: limit > 0 ? (100 * usedPts) / limit : 0,
+      used: dailyPct,
       display: `${usedPts} / ${limit}`,
       amount: usedPts,
       limit,
@@ -1516,37 +1850,59 @@ async function queryUsage(token, account = "") {
 
   if (grantedFromBills > 0 && grantedFromBills >= avail) {
     const used = grantedFromBills - avail
+    const creditsPct = (100 * used) / grantedFromBills
     windows.push({
       name: "Credits",
-      used: (100 * used) / grantedFromBills,
+      used: creditsPct,
       display: `${used} / ${grantedFromBills}`,
       amount: used,
       limit: grantedFromBills,
       unit: "credits",
-      // Display-only only while the daily pool is on the card too; alone it
-      // is the window routing weighs.
-      ...(dailyRemain !== null ? { aside: true } : {}),
+      // F2：只有当 Daily pool 的「已用%」不低于 Credits 时才把 Credits 降为 aside
+      //（显示不参与路由）。总余额消耗更快时（活体实测 Daily 40.8% vs Credits 88.4%），
+      // Credits 必须保留路由权重，否则宿主按乐观窗口继续往快耗尽的账号上堆请求。
+      ...(dailyRemain !== null && dailyPct !== null && dailyPct >= creditsPct ? { aside: true } : {}),
       ...(runsOutAt ? { runsOutAt, runsOut } : {}),
     })
   }
 
+  // F2：余额真的为 0 而账单又读不到时，也必须给宿主一个「已耗尽」窗口，
+  // 不能只给一句 balance 字符串（宿主无 used 可权衡，会继续路由）。
+  if (windows.length === 0 && avail <= 0) {
+    windows.push({ name: "Credits", used: 100, display: "0 credits left", amount: 1, limit: 1, unit: "credits" })
+  }
+
+  const withAvail = (out) => {
+    // 非枚举：供 usage() 判断余额是否恢复（清 billing hold），不会随 {...result} 进宿主卡片
+    Object.defineProperty(out, "available", { value: avail, enumerable: false, configurable: true })
+    return out
+  }
   if (windows.length === 0) {
-    return {
+    return withAvail({
       ...(plan ? { plan } : {}),
       ...(untilIso ? { until: untilIso } : {}),
       balance: `${avail} credits`,
       windows,
-    }
+    })
   }
-  return {
+  return withAvail({
     ...(plan ? { plan } : {}),
     ...(untilIso ? { until: untilIso } : {}),
     windows,
-  }
+  })
 }
 
+// S1：全插件唯一的账号键。loader / usage / checkin / 自动领取 / 冷却桶必须用同一把键，
+// 否则 billing/restricted hold 在「usage 写、loader 读」两条路之间对不上。
+// 字段顺序定死 accountId 优先；都没有时退回 token 哈希（绝不落到共享常量桶）。
+function accountKeyOf(a) {
+  const id = String(a?.accountId || a?.uid || a?.phone || a?.name || "")
+  if (id) return id
+  const tok = String(a?.access || "")
+  return tok ? "tok:" + createHash("sha256").update(tok).digest("hex").slice(0, 16) : "raccoon"
+}
 function usageAccount(a) {
-  return String(a?.accountId || a?.uid || a?.phone || a?.name || "")
+  return accountKeyOf(a)
 }
 
 // 第二十六轮：过期判据统一。全库其余处（allBills/availablePoints/setting_info
@@ -1607,11 +1963,31 @@ function billKey(item) {
   return String(item?.bill_id || item?.biz_id || `${item?.created_at ?? ""}:${item?.points ?? 0}:${item?.event_name ?? ""}`)
 }
 
+// F10：把厂商的 created_at 统一折算成北京日期（YYYY-MM-DD）再与 today 比较。
+// 旧代码 String(created_at).slice(0,10)：UTC ISO（如 2026-12-19T16:30:00Z =
+// 北京 12-20 00:30）会落到前一天，数字时间戳更直接失配 → 今日 daily_grant 被漏掉。
+function beijingDateOf(value) {
+  if (value == null || value === "") return ""
+  const s = typeof value === "string" ? value.trim() : value
+  if (typeof s === "number" || (typeof s === "string" && /^\d{10,13}$/.test(s))) {
+    let ms = Number(s)
+    if (!Number.isFinite(ms)) return ""
+    if (ms < 1e12) ms *= 1000
+    return beijingTodayKey(ms)
+  }
+  if (typeof s !== "string") return ""
+  const m = /^(\d{4}-\d{2}-\d{2})/.exec(s)
+  // 不带时区的字符串是厂商本地（北京）墙上时间：日期部分就是北京日期
+  if (m && !/(?:[zZ]|[+-]\d{2}:?\d{2})$/.test(s)) return m[1]
+  const ms = Date.parse(s)
+  if (Number.isFinite(ms)) return beijingTodayKey(ms)
+  return m ? m[1] : ""
+}
+
 function isCheckinGrantBill(item, today) {
   const pts = Math.floor(Number(item?.points) || 0)
   if (pts <= 0) return false
-  const createdAt = String(item?.created_at ?? "")
-  if (createdAt.slice(0, 10) !== today) return false
+  if (beijingDateOf(item?.created_at) !== today) return false
   const biz = String(item?.biz_type ?? "")
   return !biz || biz === "daily_grant" || biz === "reward_grant"
 }
@@ -1690,7 +2066,29 @@ function killProcessTree(pid) {
     if (process.platform === "win32") {
       spawn("taskkill", ["/PID", String(pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" }).on("error", () => {})
     } else {
-      process.kill(pid, "SIGKILL")
+      // F14 复核：领取脚本在 POSIX 下以 detached 启动（自成进程组），Chrome 又
+      // 由脚本以 detached 启动。直接 SIGKILL 脚本会让它的 SIGTERM/exit 清理钩子
+      // 来不及杀掉 Chrome 进程组 → 孤儿浏览器锁住 profile。先给整个脚本组发
+      // SIGTERM，让脚本的钩子 kill(-chromePid) 并删目录；2s 后仍活着才 SIGKILL。
+      const signalGroup = (sig) => {
+        try {
+          process.kill(-pid, sig)
+        } catch (e) {
+          if (e?.code === "ESRCH") {
+            try { process.kill(pid, sig) } catch {}
+          }
+        }
+      }
+      signalGroup("SIGTERM")
+      const t = setTimeout(() => {
+        try {
+          process.kill(-pid, 0)
+        } catch {
+          return
+        }
+        signalGroup("SIGKILL")
+      }, 2000)
+      t.unref?.()
     }
   } catch {}
 }
@@ -1706,12 +2104,40 @@ async function autoClaimDaily(token, timeoutMs = Number(process.env.RACCOON_CLAI
   if (process.env.NODE_TEST_CONTEXT && process.env.RACCOON_AUTO_CLAIM !== "1") return { ok: false, skipped: "测试环境" }
   if (!token) return { ok: false, skipped: "没有可用令牌" }
   if (!existsSync(CLAIM_SCRIPT)) return { ok: false, skipped: "领取脚本未随包发布" }
-  const key = String(token).slice(-24)
+  // F26：单飞键优先用账号（token 刷新后仍是同一个账号，不会新旧 token 各起一个浏览器）
+  const key = deps.accountKey ? "acct:" + acctTag(deps.accountKey) : String(token).slice(-24)
   const running = autoClaimState.inflight.get(key)
   if (running) return await running
   const p = runAutoClaim(token, timeoutMs, deps).finally(() => autoClaimState.inflight.delete(key))
   autoClaimState.inflight.set(key, p)
+  // 不主动淘汰 inflight：条目在 finally 自删；淘汰运行中条目会让同账号再起一个浏览器（L2）
   return await p
+}
+
+// F26：令牌改走 stdin（JSON 一行），不再放进子进程环境变量（同用户进程可读 environ）。
+// 同时把出网代理选择传给子进程：direct 时清掉代理变量，显式代理时覆盖。
+function childEnvForClaim() {
+  const env = { ...process.env }
+  delete env.RC_ACCESS_TOKEN
+  env.RC_CLAIM_TOKEN_STDIN = "1"
+  const p = outbound.proxy
+  // M3：领取脚本是独立 Node 子进程：脚本内厂商请求用 vendor undici dispatcher，
+  // Chrome 按 RACCOON_CLAIM_PROXY 加 --proxy-server/--no-proxy-server；这里同步环境
+  // 代理只是 Node 24 的兜底，CDP 本机回环必须始终直连（NO_PROXY）。
+  env.RACCOON_CLAIM_PROXY = p === "" ? "direct" : p || ""
+  if (p === "") {
+    for (const k of ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "https_proxy", "http_proxy", "all_proxy"]) delete env[k]
+    env.NO_PROXY = "*"
+    env.NODE_USE_ENV_PROXY = "0"
+  } else if (p) {
+    for (const k of ["HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy"]) env[k] = p
+    delete env.ALL_PROXY
+    delete env.all_proxy
+    env.NO_PROXY = "localhost,127.0.0.1,::1"
+    env.no_proxy = env.NO_PROXY
+    env.NODE_USE_ENV_PROXY = "1"
+  }
+  return env
 }
 
 async function runAutoClaim(token, timeoutMs, deps) {
@@ -1721,14 +2147,19 @@ async function runAutoClaim(token, timeoutMs, deps) {
     let child
     try {
       child = spawnImpl(claimRuntimeNode(), [CLAIM_SCRIPT], {
-        env: { ...process.env, RC_ACCESS_TOKEN: token },
-        stdio: ["ignore", "pipe", "pipe"],
+        env: childEnvForClaim(),
+        stdio: ["pipe", "pipe", "pipe"],
         windowsHide: true,
+        ...(process.platform !== "win32" ? { detached: true } : {}),
       })
     } catch (e) {
       resolve({ ok: false, reason: String(e?.message || e) })
       return
     }
+    try {
+      child.stdin?.on?.("error", () => {})
+      child.stdin?.end?.(JSON.stringify({ access_token: token }))
+    } catch {}
     let out = ""
     let settled = false
     let timer = null
@@ -1839,6 +2270,18 @@ const claimState = (globalThis.__magpieRaccoonClaim ??= { waiting: new Map(), se
 const claimWaiting = claimState.waiting
 const claimWaitFile = () => join(dirname(topBalanceFile()), "raccoon-daily-claim.json")
 
+// F26：进程内小缓存统一封顶，长期运行的宿主不会因账号数量增长而无限膨胀。
+function mapSetCapped(map, key, value, cap = 512) {
+  if (map.has(key)) map.delete(key)
+  map.set(key, value)
+  while (map.size > cap) map.delete(map.keys().next().value)
+}
+function setAddCapped(set, value, cap = 512) {
+  if (set.has(value)) set.delete(value)
+  set.add(value)
+  while (set.size > cap) set.delete(set.values().next().value)
+}
+
 function readClaimWaits() {
   try {
     const raw = JSON.parse(readFileSync(claimWaitFile(), "utf8"))
@@ -1855,23 +2298,24 @@ function claimWaitsToday(account) {
   // usage 有 60s 缓存，这里至多每账号每分钟读一次小文件，代价可忽略。
   const disk = readClaimWaits()[account]
   const day = typeof disk === "string" ? disk : ""
-  claimWaiting.set(account, day)
+  mapSetCapped(claimWaiting, account, day)
   return day === beijingTodayKey()
 }
 
 function setClaimWait(account, day) {
   if (!account) return
-  claimWaiting.set(account, day)
+  mapSetCapped(claimWaiting, account, day)
   try {
     const file = claimWaitFile()
-    const all = readClaimWaits()
-    if ((all[account] ?? "") === day) return
-    if (day) all[account] = day
-    else delete all[account]
-    mkdirSync(dirname(file), { recursive: true })
-    const tmp = `${file}.${process.pid}.tmp`
-    writeFileSync(tmp, JSON.stringify(all))
-    renameSync(tmp, file)
+    withFileLock(file, () => {
+      const all = readClaimWaits()
+      if ((all[account] ?? "") === day) return
+      if (day) all[account] = day
+      else delete all[account]
+      const tmp = `${file}.${process.pid}.${Math.random().toString(36).slice(2, 8)}.tmp`
+      writeFileSync(tmp, JSON.stringify(all))
+      renameSync(tmp, file)
+    })
   } catch {}
 }
 
@@ -1914,11 +2358,14 @@ function settleNewGrants(beforeKeys, after, onboardingPts) {
     }
   }
   const hasRewardBill = list.some((item) => String(item?.biz_type ?? "") === "reward_grant")
+  const hasDailyBill = list.some((item) => String(item?.biz_type ?? "") === "daily_grant")
   if (onboardingPts > 0 && !hasRewardBill) {
     newlyGranted += onboardingPts
     if (!names.includes("桌面端首次登录奖励")) names.push("桌面端首次登录奖励")
   }
-  return { newlyGranted, names }
+  // F9：hasDaily 供「签到前快照失败（beforeKeys=null）」时兜底判定「今日已入账」，
+  // 此时增量未知，newlyGranted 仍为 0（不虚报 +N），但不再把已入账说成未入账。
+  return { newlyGranted, names, hasDaily: hasDailyBill }
 }
 
 async function performCheckIn(a, save) {
@@ -1954,7 +2401,7 @@ async function performCheckIn(a, save) {
   let autoClaim = null
   if (claim === "claimable") {
     try {
-      autoClaim = await autoClaimDaily(token)
+      autoClaim = await autoClaimDaily(token, Number(process.env.RACCOON_CLAIM_TIMEOUT_MS) || 240000, { accountKey: usageAccount(a) })
     } catch (e) {
       autoClaim = { ok: false, reason: String(e?.message || e) }
     }
@@ -1977,13 +2424,13 @@ async function performCheckIn(a, save) {
   const autoNote = autoClaimNote(autoClaim, claim)
 
   let onboardingPts = 0
-  const accountKey = a?.uid || a?.accountId || a?.access
+  const accountKey = accountKeyOf(a)
   const alreadySettled = a?.onboardingSettled || (a?.source === "desktop" && desktopOnboardingSettled.has(accountKey))
   if (!alreadySettled) {
     const grant = await claimDesktopOnboardingGrant(token)
     onboardingPts = grant.points
     if (grant.settled) {
-      if (a?.source === "desktop") desktopOnboardingSettled.add(accountKey)
+      if (a?.source === "desktop") setAddCapped(desktopOnboardingSettled, accountKey, 512)
       else if (save) await save({ ...a, onboardingSettled: true }).catch(() => {})
     }
   }
@@ -1996,7 +2443,7 @@ async function performCheckIn(a, save) {
     return billsReadFailedOutcome(claim, onboardingPts, hint, e?.message ?? String(e))
   }
 
-  const { newlyGranted, names } = settleNewGrants(beforeKeys, after, onboardingPts)
+  const { newlyGranted, names, hasDaily } = settleNewGrants(beforeKeys, after, onboardingPts)
 
   if (newlyGranted > 0) {
     return {
@@ -2004,6 +2451,11 @@ async function performCheckIn(a, save) {
       credit: newlyGranted,
       message: `${names.join(" + ") || "今日积分"} +${newlyGranted}` + (claim === "claimable" ? `；${hint}` : ""),
     }
+  }
+  // F9：签到前账单快照没读到，但签到后的账单里已有今日 daily_grant → 如实报已入账
+  //（增量未知，不宣称 +N）。旧代码只看 beforeKeys 非空时的增量，会误报「待领取/未入账」。
+  if (beforeKeys === null && hasDaily) {
+    return { outcome: "done", message: "今日每日积分已入账（今日发放账单已存在）" }
   }
   // 修复 BUG-I：厂商说要人工领取，就报「待领取 + 去哪领」，绝不假报「今日已签到」
   if (claim === "claimable") {
@@ -2077,13 +2529,13 @@ function parseCallbackInput(raw, expectedState) {
 }
 
 async function exchangeAuthCode(code) {
-  const res = await fetch(`${authBase()}/login_with_authorization_code`, {
+  const res = await hostFetch(`${authBase()}/login_with_authorization_code`, {
     method: "POST",
     headers: { "Content-Type": "application/json", Accept: "application/json" },
     body: JSON.stringify({ authorization_code: code }),
     signal: AbortSignal.timeout(30_000),
   })
-  const payload = await res.json().catch(() => ({}))
+  const payload = (await readJsonLimited(res, SMALL_JSON_MAX, "授权码换取响应").catch(() => null)) ?? {}
   if (Number(payload?.code) === 200035) {
     throw new Error("授权码已失效，请重新发起网页登录")
   }
@@ -2255,9 +2707,9 @@ function desktopSignIn() {
 // from the account and the conversation's first user message, which later turns
 // repeat.
 
-const RACCOON_SESSION_HEADER = "x-magpie-raccoon-session"
+const SESSION_HEADER_NAME = "x-magpie-raccoon-session"
 const INBOUND_SESSION_HEADERS = [
-  RACCOON_SESSION_HEADER,
+  SESSION_HEADER_NAME,
   "x-magpie-session",
   "x-opencode-session",
   "x-session-id",
@@ -2340,7 +2792,13 @@ function turnOf(session, body) {
 
 // ---- Plugin export ----------------------------------------------------------
 
-export const RaccoonAuthPlugin = async ({ client, magpie } = {}) => {
+export const RaccoonAuthPlugin = async ({ client, magpie } = {}, options = {}) => {
+  // F5：出网统一走可注入的 fetch（options.fetch / magpie.fetch），并解析代理选择：
+  // 插件选项 proxy / 环境变量 RACCOON_PROXY：留空跟随宿主，direct 直连，或显式代理 URL。
+  outbound.impl = typeof options?.fetch === "function" ? options.fetch : typeof magpie?.fetch === "function" ? magpie.fetch : null
+  outbound.proxy = resolveProxy(magpie, options)
+  // M3：Node 路不再改宿主环境变量/全局 dispatcher；每个请求由 hostFetch 指定
+  // 自己的 undici dispatcher（ProxyAgent 或 direct Agent），见文件上方 dispatcherFor。
   // 请求体无损去重默认开；显式关闭（magpie 插件选项 body_dedupe=false）才不做。
   const dedupeOn = () => {
     try { return magpie?.option?.(PROVIDER_ID, "body_dedupe") !== false } catch { return true }
@@ -2359,7 +2817,7 @@ export const RaccoonAuthPlugin = async ({ client, magpie } = {}) => {
       if (id !== PROVIDER_ID || !input?.sessionID || !output?.headers) return
       const session = String(input.sessionID).trim()
       if (!session || /^magpie-[0-9a-f]{24}$/.test(session)) return
-      output.headers[RACCOON_SESSION_HEADER] = session.slice(0, 128)
+      output.headers[SESSION_HEADER_NAME] = session.slice(0, 128)
     },
     config: async (config) => {
       config.provider ??= {}
@@ -2390,6 +2848,10 @@ export const RaccoonAuthPlugin = async ({ client, magpie } = {}) => {
           return fellBack(provider.models)
         }
       },
+      // F22：给 OpenCode 2.x 兼容层的 provider.warming() 用——目录预热还在途时返回 promise
+      warming() {
+        return catalogState.inflight || catalogState.warm?.pending || null
+      },
     },
     auth: {
       provider: PROVIDER_ID,
@@ -2398,8 +2860,14 @@ export const RaccoonAuthPlugin = async ({ client, magpie } = {}) => {
         {
           key: "body_dedupe",
           label: "请求体无损去重",
-          description: "（默认开）只折叠逐字节相同的重复消息（相邻重复 / 重复 system / 整段重复粘贴），删的是纯重复、不丢信息。小浣熊按输入 token 计积分，重复部分不再重复扣费。",
+          description: "（默认开）只折叠逐字节完全相同的重复消息：相邻的全等消息（任意角色，含用户连发两条完全一样的内容）与重复出现的相同 system/developer 消息。已不再做「整段砍半」；删的是纯重复、不丢信息。小浣熊按输入 token 计积分，重复部分不再重复扣费。",
           default: true,
+        },
+        {
+          key: "proxy",
+          label: "出网代理",
+          description: "留空 = 跟随宿主环境变量（HTTPS_PROXY）；填 direct 绕过本地代理直连；也可填 http://127.0.0.1:7897 这样的代理 URL。本地代理连接被拒（ECONNREFUSED）时会自动改直连重试一次。",
+          default: "",
         },
       ],
       async refresh(auth) {
@@ -2438,12 +2906,23 @@ export const RaccoonAuthPlugin = async ({ client, magpie } = {}) => {
             const req = input instanceof Request ? input : null
             let bodyText = init?.body
             if (bodyText === undefined && req) {
-              // body 已被读过的 Request 再 clone() 会抛 TypeError；按「没有
-              // body」处理，别让一个畸形入参把整个请求打成异常。
+              // body 已被读过的 Request 再 clone() 会抛 TypeError。
+              // F7：旧代码把这种情况当「没有 body」继续发 —— 上游收到的是无 body
+              // 的 POST（静默丢请求体）。现在明确返回 400，绝不发空 body 的 chat 请求。
               try {
                 bodyText = await req.clone().text()
               } catch {
-                bodyText = undefined
+                dbg("request_body_unreadable", { method: init?.method ?? req.method ?? "" })
+                return new Response(
+                  JSON.stringify({
+                    error: {
+                      message: "商汤小浣熊插件：入参 Request 的 body 已被读取或不可读，无法转发本次请求（请传入未消费的 Request，或通过 init.body 提供请求体）",
+                      type: "invalid_request_error",
+                      code: "raccoon_request_body_unreadable",
+                    },
+                  }),
+                  { status: 400, headers: { "Content-Type": "application/json", "X-Magpie-Sign-In": "kept" } },
+                )
               }
             }
             let parsedBody = null
@@ -2480,16 +2959,10 @@ export const RaccoonAuthPlugin = async ({ client, magpie } = {}) => {
             // any model listing still gets levelled.
             await warmCatalog(a.access)
             const thinking = thinkingOf(requestedModel)
-            if (thinking) {
-              const levelled = applyThinkingLevel(bodyText, thinking)
-              if (levelled) bodyText = levelled
-            }
-            // 无损瘦身：只折叠逐字节相同的重复消息（不丢信息），
-            // 按输入 token 计费下省掉「同一份内容发了多遍」的量。
-            if (dedupeOn()) {
-              const slimmed = slimChatBody(bodyText)
-              if (slimmed !== null) bodyText = slimmed
-            }
+            // F23：思考档位改写 + 无损去重合并为一次 parse/stringify（大请求体省一遍全量
+            // JSON 往返）。去重默认开，只折叠逐字节相同的重复消息，不截断历史。
+            const shaped = shapeChatBody(bodyText, thinking, dedupeOn())
+            if (shaped !== null) bodyText = shaped
 
             const sendOnce = (cred, attempt = 0) => {
               // 会话 id 从入站头读（宿主/agent 可能给了），但出网头只发桌面客户端
@@ -2520,7 +2993,7 @@ export const RaccoonAuthPlugin = async ({ client, magpie } = {}) => {
                   : timeoutMs > 0 && signal
                     ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)])
                     : signal
-              return fetch(req ? req.url : input, {
+              return hostFetch(req ? req.url : input, {
                 ...init,
                 method: init?.method ?? req?.method ?? "POST",
                 headers,
@@ -2532,7 +3005,7 @@ export const RaccoonAuthPlugin = async ({ client, magpie } = {}) => {
             // ---- 解限流链路（参考 cat-clash/1111 / magpie-marvis 0.9.0）----
             // pacing 节流 → 熔断闸 → 出网 → 401 刷新重试 → 429/5xx 退避重试
             // → 归一 429 Retry-After → 空 body 错误补文案。
-            const accountKey = a?.uid || a?.accountId || "raccoon"
+            const accountKey = accountKeyOf(a)
             const maxRetries = retryMax()
             let res = null
             let attempt = 0
@@ -2543,15 +3016,28 @@ export const RaccoonAuthPlugin = async ({ client, magpie } = {}) => {
             let refreshTransient = false
             // 循环外留用：出循环后算 signInState 要用（同 signInNow 的判据）
             let authDead = false
+            // F26：网层重试独立计数，不再与 HTTP 瞬态重试共用 attempt（网层抖动不挤占 HTTP 重试额度）
+            let netAttempts = 0
+            // F26：刷新成功后重发撞网层错误 → 合成 502 并跳过后续重试，避免再发一次
+            let resendFailed = false
+            const billingWaitMs = billingCooldownMs()
 
             while (true) {
               const breaker = breakerCheck(accountKey)
               if (!breaker.allowed) {
                 const secs = Math.max(1, Math.ceil(breaker.retryAfterMs / 1000))
-                res = busyResponse(429, `商汤小浣熊请求过于频繁，已本地熔断，请 ${secs}s 后重试`, {
+                // F1/F8/F25：本地暂停分三类——积分余额不足 / 厂商临时限制 / 连续失败熔断
+                const why =
+                  breaker.reason === "billing"
+                    ? `商汤小浣熊积分余额不足，本账号已暂停，请 ${secs}s 后重试`
+                    : breaker.reason === "restricted"
+                      ? `商汤小浣熊账号被厂商临时限制，本账号已暂停，请 ${secs}s 后重试`
+                      : `商汤小浣熊请求过于频繁，已本地熔断，请 ${secs}s 后重试`
+                res = busyResponse(429, why, {
                   "Retry-After": String(secs),
-                  "X-Magpie-Rate-Limit-Local": "breaker",
+                  "X-Magpie-Rate-Limit-Local": breaker.reason || "breaker",
                 })
+                dbg("local_hold", { account: acctTag(accountKey), reason: breaker.reason || "breaker", retryAfterMs: breaker.retryAfterMs })
                 break
               }
 
@@ -2574,27 +3060,46 @@ export const RaccoonAuthPlugin = async ({ client, magpie } = {}) => {
                 // 网层错误（连接重置/DNS 等，响应头都没拿到）：大概率发送前失败，
                 // 重发安全；但无法排除「上游已收到、响应前重置」，故只重试 netRetryMax
                 // 次（默认 1，独立于 HTTP 瞬态 retryMax=3），把双计费窗口压到最小。
-                if (attempt < netRetryMax()) {
-                  attempt += 1
-                  await sleep(backoffMs(attempt))
+                if (netAttempts < netRetryMax()) {
+                  netAttempts += 1
+                  const waitMs = backoffMs(netAttempts)
+                  dbg("net_retry", { account: acctTag(accountKey), netAttempts, waitMs })
+                  await sleep(waitMs)
                   continue
                 }
                 throw e
               }
 
               // 200 + JSON 业务信封归一（code!==0 → 真实错误状态码）
-              res = await normalizeEnvelope(res)
+              res = await normalizeEnvelope(res, { textPlain: !wantsStream })
 
               if (res.status === 401 && a.refresh && a.source !== "desktop" && !didRenew) {
+                let refreshed = false
                 try {
                   const retryAuth = await currentAuth(client, a, true)
                   a = retryAuth.a
                   didRenew = true
-                  const again = await sendOnce(a, attempt)
-                  res.body?.cancel().catch(() => {})
-                  res = await normalizeEnvelope(again)
+                  refreshed = true
                 } catch (e) {
                   if (e?.signIn !== "expired") refreshTransient = true
+                }
+                if (refreshed) {
+                  let again = null
+                  try {
+                    again = await sendOnce(a, attempt)
+                  } catch (e) {
+                    // F26：旧代码把这里抛的网层错误吞进上面同一个 catch → 返回旧 401。
+                    // 现在合成 502 + kept，并标记 resendFailed 不再重试（防双计费）。
+                    if (init?.signal?.aborted || req?.signal?.aborted) throw e
+                    dbg("resend_failed", { account: acctTag(accountKey), reason: String(e?.message || e).slice(0, 100) })
+                    res.body?.cancel().catch(() => {})
+                    resendFailed = true
+                    res = busyResponse(502, `商汤小浣熊刷新登录态后重试失败：${e?.message ?? String(e)}`, { "X-Magpie-Sign-In": "kept" })
+                  }
+                  if (again) {
+                    res.body?.cancel().catch(() => {})
+                    res = await normalizeEnvelope(again, { textPlain: !wantsStream })
+                  }
                 }
               }
 
@@ -2609,16 +3114,58 @@ export const RaccoonAuthPlugin = async ({ client, magpie } = {}) => {
               const restricted = await restrictedAnswer(res, signInNow)
               if (restricted) {
                 breakerReset(accountKey)
+                // F8/F25：账号级 3h 暂停写进本地冷却（落盘），即使宿主不认 Retry-After，
+                // 插件自身在冷却期内也不再出网。
+                holdAccount(accountKey, restrictedRestS() * 1000, "restricted")
+                dbg("restricted", { account: acctTag(accountKey), retryAfterS: restrictedRestS() })
                 return restricted
               }
 
+              // F1：积分余额不足是账号级确定性错误——不重试、不按模型级 400 透传，
+              // 转成 402 + Retry-After 并写本地冷却（充值或次日发放恢复后由 usage 清除）。
+              if (!resendFailed && (res.status === 400 || res.status === 402 || res.status === 429)) {
+                let peek = ""
+                try {
+                  peek = (await readTextLimited(res.clone(), 64 * 1024)).text
+                } catch {}
+                let peekPayload = null
+                try {
+                  peekPayload = JSON.parse(peek)
+                } catch {}
+                if (billingExhaustedSaid(peekPayload, peek)) {
+                  res.body?.cancel().catch(() => {})
+                  holdAccount(accountKey, billingWaitMs, "billing")
+                  dbg("billing_exhausted", { account: acctTag(accountKey), status: res.status })
+                  res = new Response(
+                    JSON.stringify({
+                      error: {
+                        message: `商汤小浣熊积分余额不足（本账号已本地暂停 ${Math.round(billingWaitMs / 1000)}s，充值或次日发放恢复后自动解除）`,
+                        type: "raccoon_insufficient_credits",
+                        code: 402,
+                      },
+                    }),
+                    {
+                      status: 402,
+                      headers: {
+                        "Content-Type": "application/json",
+                        "Retry-After": String(Math.max(1, Math.ceil(billingWaitMs / 1000))),
+                        "X-Magpie-Sign-In": signInNow,
+                        "X-Magpie-Rate-Limit-Local": "billing",
+                      },
+                    },
+                  )
+                  break
+                }
+              }
+
               const tr = classifyTransient(res.status)
-              if (tr.transient && attempt < maxRetries) {
+              if (tr.transient && attempt < maxRetries && !resendFailed) {
                 // 流式请求体不重试：上游可能已经开始生成并计费
                 if (!wantsStream) {
                   attempt += 1
                   if (res.status === 429) retried429 += 1
                   const waitMs = retryAfterMsOf(res) || backoffMs(attempt)
+                  dbg("http_retry", { account: acctTag(accountKey), status: res.status, attempt, waitMs })
                   // 丢弃的响应 body 要显式取消，否则重试风暴下连接一直挂着
                   res.body?.cancel().catch(() => {})
                   await sleep(waitMs)
@@ -2637,7 +3184,7 @@ export const RaccoonAuthPlugin = async ({ client, magpie } = {}) => {
               // 审计 BUG-F：400/403/404 是用户参数或模型级错误，连败 5 次会
               // 把正常账号本地熔断，第 6 个完全合法的请求被 429 拒绝。
               if (res.ok) breakerReset(accountKey)
-              else if (classifyTransient(res.status).transient || res.status >= 500) breakerRecord(accountKey)
+              else if (!resendFailed && (classifyTransient(res.status).transient || res.status >= 500)) breakerRecord(accountKey)
 
               res = await clarifyError(res, attempt)
               break
@@ -2645,6 +3192,7 @@ export const RaccoonAuthPlugin = async ({ client, magpie } = {}) => {
 
             // 同 signInNow：新 token 仍 401 → kept（上游/代理问题）；刷新瞬态失败 → kept
             const signInState = authDead ? "expired" : didRenew && res.ok ? "renewed" : "kept"
+            dbg("chat_done", { account: acctTag(accountKey), status: res?.status, retries: attempt, netAttempts, renewed: didRenew })
             return rewriteSseModel(res, requestedModel, signInState, wantsStream)
           },
         }
@@ -2661,6 +3209,11 @@ export const RaccoonAuthPlugin = async ({ client, magpie } = {}) => {
         try {
           let a
           ;({ a, didRenew } = await currentAuth(client, auth))
+          // 复核：有活跃 billing hold 时必须强制新鲜查询。60s usage 成功缓存可能
+          // 是余额耗尽前读到的（available>0），直接拿来会立刻 holdClear 掉刚写的
+          // 暂停，让后续请求继续撞厂商。清掉该账号缓存，让下面的 available 来自
+          // 本次真实响应；余额确实恢复（>0）才允许解除。
+          if (holdReasonOf(usageAccount(a)) === "billing") dropUsageCache(a)
           let result
           try {
             result = await cachedQueryUsage(a.access, usageAccount(a))
@@ -2672,6 +3225,16 @@ export const RaccoonAuthPlugin = async ({ client, magpie } = {}) => {
               result = await cachedQueryUsage(a.access, usageAccount(a))
             } else {
               throw e
+            }
+          }
+          // F1/F25：余额恢复（>0）→ 清掉 billing 冷却；余额为 0 → 记 billing 冷却。
+          // result.available 是非枚举字段，不会随下面的 {...result} 进宿主卡片。
+          const acctKeyU = usageAccount(a)
+          if (typeof result.available === "number") {
+            if (result.available > 0) {
+              if (holdReasonOf(acctKeyU) === "billing") holdClear(acctKeyU)
+            } else {
+              holdAccount(acctKeyU, billingCooldownMs(), "billing")
             }
           }
           return {
@@ -2744,6 +3307,29 @@ export const RaccoonAuthPlugin = async ({ client, magpie } = {}) => {
 }
 
 export const _internal = {
+  PROVIDER_NAME,
+  FALLBACK_MODELS,
+  accountKeyOf,
+  usageAccount,
+  setAddCapped,
+  shapeChatBody,
+  beijingDateOf,
+  isCheckinGrantBill,
+  hostFetch,
+  outbound,
+  resolveProxy,
+  holdAccount,
+  holdClear,
+  holdReasonOf,
+  billingExhaustedSaid,
+  billingCooldownMs,
+  readTextLimited,
+  clientAppVersion,
+  restrictedRestS,
+  rateLimitRestS,
+  mapSetCapped,
+  withFileLock,
+  childEnvForClaim,
   topBalance,
   savedTop,
   saveTop,

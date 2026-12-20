@@ -1,8 +1,11 @@
-# magpie-raccoon
+# 商汤小浣熊raccoon
 
-商汤小浣熊 OpenCode & Magpie provider plugin 的加固 fork。Provider id 保持为 `raccoon`，在社区版基础上加入节流、熔断、瞬态重试与请求体无损去重，用于缓解上游 429/502 和空 body 错误。无 MCP tools。
+商汤小浣熊（SenseTime Raccoon，`xiaohuanxiong.com`）OpenCode & Magpie provider 插件的加固 fork。
+Provider id 保持为 `raccoon`（凭据按 id 存储，绝不改动），插件显示名 `商汤小浣熊raccoon`、
+提供商名 `商汤小浣熊`。在社区版基础上加入节流、熔断、瞬态重试、积分余额保护、SSE 双看门狗、
+请求体无损去重与动态模型目录，用于缓解上游 429/502、空 body 与账号级限制。无 MCP tools。
 
-Install (authoritative spec):
+## 安装
 
 ```powershell
 magpie plugin add github:nircikt/magpie-raccoon
@@ -18,10 +21,187 @@ magpie provider test raccoon
 magpie models
 ```
 
-Development: `node scripts/check.mjs && node --test`
+GitHub/npm spec 改名或换 spec 后必须 `plugin rm` + `plugin add`（否则命中旧缓存），
+然后执行 `magpie provider on raccoon`（off/on 之后同样要补这一步，否则请求会 404）。
 
-登录方式：浏览器 OAuth 自动回环（推荐）、手动粘贴完整 callback URL / token、只读复用本机桌面客户端登录态。Token 会在到期前 5 分钟自动刷新；模型目录、上下文、输出限制、积分倍率与限免标记从上游实时同步。
+## 登录方式
 
-插件选项：`body_dedupe` 开启请求体无损去重（默认开，只折叠逐字节完全相同的重复消息）。环境变量见完整说明：<https://github.com/nircikt/magpie-raccoon#解限流020-新增>；全部在调用时读取，修改后下一个请求生效，无需重启宿主。
+1. **浏览器 OAuth 自动回环（推荐）**：打开授权页，确认授权后自动回到插件。回调只收
+   `127.0.0.1:<port>/auth/callback`、GET、唯一且匹配的 64 位十六进制 `state` 与单一 `code`；
+   授权被拒 / 换取失败 / 10 分钟超时都会给出可读结果，页面不含令牌、禁用缓存。
+2. **手动粘贴完整回调链接或 Token**：粘贴 `office-raccoon://auth/callback?code=...&state=...`，
+   或粘贴完整 JWT `access_token` / JSON 令牌对；`state` 必须与本次授权页一致。
+3. **只读复用本机桌面客户端登录态**：读取商汤小浣熊客户端保存的 `auth.json`
+   （新版 `<profile>/agent/config/auth.json`，profile 在 Windows 为 `%USERPROFILE%\.office-raccoon`、
+   macOS 为 `~/Library/Application Support/office-raccoon`；旧版 `~/.box-agent/config/auth.json`）。
+   严格只读：不写桌面端文件、不花客户端 refresh_token；桌面席位用自己登录时读到的 token，
+   客户端切到别的账号时不会把别的账号凭据发给本席位。
 
-反限流默认配置：同账号最小出网间隔 800ms + 0–400ms 抖动；连续失败 5 次后熔断，退避 30s 起、上限 8h；429 与 500/502/503/504 最多重试 3 次（2s→4s→8s）；524 与流式请求失败不重试，避免重复计费。非流式兜底超时 10 分钟，SSE 空闲 2 分钟、总时长 10 分钟。
+浏览器登录在到期前 5 分钟单飞自动续期；模型目录、上下文、输出限制、积分倍率与限免标记从上游实时同步。
+
+## 功能特性
+
+- **动态模型目录**：`GET /api/web/llm/v2/model_catalog` 实时同步，展示模型上下文、输出上限、
+  视觉/思考标签、积分倍率（`billing_multiplier` / `billing_effective_multiplier`）与限免标记。
+  目录失败回退到 `src/fallback-models.mjs` 的离线快照（`scripts/sync-fallback.mjs` 可对照/重生成）。
+- **积分与用量**：`/points/v1/balance`（403 时回退 `/office/v3/setting_info`）、积分账单 v2 分页、
+  Pro/Free 套餐与订阅到期时间。每日池窗口按厂商 `daily_points` 计算，聚合 Credits 窗口在
+  **该账号总余额消耗更快**时保留路由权重（不再一律 `aside`），余额为 0 时必定输出已耗尽窗口。
+- **每日积分与桌面首登奖励**：厂商 2026-12-09 起改为手动领取（阿里云滑块）。插件可自动过滑块
+  领取（真实有头 Chromium + CDP，见 `docs/claim-captcha.md`），失败降级为用量卡片按钮 + 人工提示；
+  桌面端首次登录 `+3000` 奖励自动领取、防双计。
+- **SSE 模型名重写**：把上游响应中的内部模型名重写为下游请求的 `model`。流式按行改写，
+  带空闲看门狗（默认 120s，只认携带负载的 `data:` 帧）与总时长上限（默认 600s）；
+  上游挂死或单行超上限时以错误帧中断，不永久占住 `maxConcurrency=1` 的槽位。
+- **请求头**：出网只发桌面客户端自己的头（`AsyncOpenAI/Python`、stainless、`x-client-*` 等），
+  入站 `User-Agent` / `X-Forwarded-For` / `X-Magpie-*` 一律不带；流式请求显式发
+  `Accept: text/event-stream`。每轮带 `X-RACCOON-Session-ID` / `X-RACCOON-Turn-ID`
+  （宿主给了会话用宿主的，否则由账号 + 首条用户消息派生，同一会话每轮复用）。
+- **账号名**：用量卡片显示账号手机号（`138****8000`，恰好 11 位才 mask），一次 per token
+  读 `user_info` 缓存，失败不影响登录与路由。
+- **无截断历史**：网关无会话记忆，历史必须全量携带；插件不做截断式裁剪。
+
+## 解限流与容错
+
+| 防线 | 行为 | 默认 |
+|---|---|---|
+| pacing 节流闸 | 同账号相邻出网强制最小间隔 + 随机抖动 | 800ms + 0–400ms 抖动 |
+| 熔断器 | 连续失败达阈值本地拒绝，指数退避、半开探测，成功清零 | 阈值 5，基数 30s，封顶 8h |
+| 瞬态重试 | 429 与 500/502/503/504/529 退避重试 | 最多 3 次，2s→4s→8s 封顶 15s |
+| 网层重试 | 连接重置/DNS 等发送前失败重发 | 最多 1 次（独立上限，不挤占 HTTP 重试） |
+| Retry-After 归一 | 429 无该头时补退避时长；200 信封 `200113` 也归一为 429 | 上限 60s；短限流默认休息 60s |
+| 账号级暂停（落盘） | 积分余额不足 / 厂商临时限制 / 熔断冷却写入 `raccoon-cooldowns.json`，重启后仍生效；跨进程锁内读-合并-写 + 清除墓碑 + mtime 重载，两个宿主进程互相可见 | 余额不足 300s，限制 3h |
+| 524 / 流式失败 | 不重试（防上游已生成、重复计费） | — |
+| 空 body 错误 | 补可读文案；读取有界（错误体 64KiB）+ 限时（空闲/总时长双上限，超时取消上游流） | — |
+
+熔断只对 429/5xx 计数（400/403/404 是模型级或参数错误，不连败熔断合法账号）。
+`maxConcurrency` 保持 `1`，配合本地 pacing 与熔断就是对这个厂商的最快节奏；
+宿主侧 `accountConcurrency` 建议保持 1（值过大会让 pacing 防不住并发在途数，触发分钟级限制）。
+
+## 插件选项
+
+- `body_dedupe`：请求体无损去重，默认开。只折叠逐字节完全相同的重复消息：相邻的全等消息
+  （任意角色，含用户连发两条完全一样的内容）与重复出现的相同 system/developer 消息。
+  已不再做「整段砍半」；删的是纯重复、不丢信息。小浣熊按输入 token 计积分，重复部分不再重复扣费。
+- `proxy`：出网代理，默认空 = 跟随宿主环境变量（`HTTPS_PROXY` 等）；填 `direct` 直连；也可填
+   `http://127.0.0.1:7897` 这样的代理 URL。本地代理连接被拒（`proxyconnect ECONNREFUSED`）时
+   请求根本没出本机，插件会自动改直连再试一次。
+   Node 运行时通过随包 undici 给每个请求指定 dispatcher（显式代理 → `ProxyAgent`；
+   `direct` → 不读环境代理的 `Agent`），不改宿主环境变量或全局 dispatcher；Bun 用原生 `init.proxy`。
+   领取子进程的厂商请求走同一 dispatcher，Chrome 按选择加 `--proxy-server` / `--no-proxy-server`；
+   CDP 本机回环（127.0.0.1）始终直连，不受代理影响。
+
+## 环境变量
+
+全部在调用时读取，修改后对下一个请求生效，无需重启宿主。
+
+**站点与客户端指纹（F16，全部可覆盖）**
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `RACCOON_MAIN_SITE_URL` | `https://xiaohuanxiong.com` | 站点主域（去掉末尾斜杠） |
+| `RACCOON_AUTH_API_BASE` | `<主域>/api/web/auth/v1` | 登录/续期 API 根 |
+| `RACCOON_LLM_BASE_URL` | `<主域>/api/web/llm/v2` | 模型目录与对话 API 根 |
+| `RACCOON_CLIENT_VERSION` | `1.3.0` | 桌面客户端版本头（厂商升级后可覆盖） |
+| `RACCOON_CLIENT_PACKAGE` | `@raccoon/office-desktop` | `x-client-name` 值 |
+| `RACCOON_OPENAI_PYTHON` | `2.8.0` | `AsyncOpenAI/Python` 版本 |
+| `RACCOON_CPYTHON` | `3.12.13` | stainless CPython 版本 |
+| `RACCOON_READ_TIMEOUT_S` | `1200.0` | stainless 读超时 |
+| `RACCOON_BOX_AGENT_CONFIG_DIR` | — | 直接指定桌面端 `auth.json` 所在目录（优先） |
+
+**解限流 / 重试**
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `RACCOON_MIN_REQUEST_INTERVAL_MS` | `800` | 同账号最小出网间隔（0 关闭） |
+| `RACCOON_REQUEST_JITTER_MS` | `400` | 随机抖动 |
+| `RACCOON_PACING_SCOPE` | `account` | 或 `global` 全账号共用一条时间轴 |
+| `RACCOON_RISK_THRESHOLD` | `5` | 连败几次熔断（0 关闭） |
+| `RACCOON_RISK_COOLDOWN_MS` | `30000` | 熔断退避基数 |
+| `RACCOON_RISK_COOLDOWN_MAX_MS` | `28800000` | 退避封顶（8h） |
+| `RACCOON_RISK_SCOPE` | `account` | 或 `global` |
+| `RACCOON_RETRY_MAX` | `3` | HTTP 瞬态重试次数（0 关闭） |
+| `RACCOON_RETRY_BASE_MS` | `2000` | 退避基数 |
+| `RACCOON_RETRY_CAP_MS` | `15000` | 退避封顶 |
+| `RACCOON_RETRY_AFTER_CAP_MS` | `60000` | 上游 `Retry-After` 采纳上限 |
+| `RACCOON_NET_RETRY_MAX` | `1` | 网层（发送前连接失败）重试上限 |
+| `RACCOON_RATE_LIMIT_REST_S` | `60` | `200113` 短限流归一后的休息秒数 |
+| `RACCOON_RESTRICTED_REST_S` | `10800` | `200109` 账号限制的休息秒数（默认 3h） |
+| `RACCOON_CHAT_TIMEOUT_MS` | `0` | 出网总超时（0 = 不限时，流式安全） |
+| `RACCOON_NONSTREAM_TIMEOUT_MS` | `600000` | 非流式兜底超时：防挂死占满并发槽（0 关闭） |
+| `RACCOON_STREAM_IDLE_MS` | `120000` | SSE 空闲看门狗：多久无负载 `data:` 帧即中断（0 关闭） |
+| `RACCOON_STREAM_TOTAL_MS` | `600000` | SSE 总时长上限：到点必断，防心跳挂流（0 关闭） |
+| `RACCOON_SSE_CARRY_MAX` | `1048576` | SSE 单行未终止 carry 上限（1MiB），超限以错误帧中断 |
+
+**积分与签到**
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `RACCOON_BILLING_COOLDOWN_MS` | `300000` | 积分余额不足后的本地账号级暂停时长 |
+| `RACCOON_AUTO_CLAIM` | 开（`0` 关） | 是否自动跑滑块领取；测试环境默认跳过 |
+| `RACCOON_CLAIM_TIMEOUT_MS` | `240000` | 单次自动领取的超时（超时杀进程树 + 清 profile） |
+| `RACCOON_NODE` | `process.execPath` | 领取脚本用的 Node 路径（需 Node 22+） |
+| `RACCOON_CLAIM_ORIGIN` | `<主域>` | 领取脚本访问站点（可单独覆盖） |
+| `RACCOON_CLAIM_SCENE_ID` | `1pkmy0x3` | 阿里云验证码场景 ID |
+| `RACCOON_CLAIM_PREFIX` | `hk1r5l` | 阿里云验证码前缀 |
+| `RACCOON_CLAIM_SDK_URL` | `o.alicdn.com/...AliyunCaptcha.js` | 验证码 SDK 地址 |
+| `RACCOON_CLAIM_UA` | 内置 Chrome/158 UA | 领取脚本 API 调用的 UA（浏览器起来后用真实 UA） |
+
+**调试与落盘**
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `RACCOON_DEBUG` | 关 | `1/true/yes/on` 时向 stderr 打结构化事件（token/手机号等一律脱敏） |
+| `RACCOON_TOP_BALANCE_FILE` | `<magpie 配置目录>/raccoon-top-balance.json` | 最高余额落盘路径 |
+| `RACCOON_COOLDOWN_FILE` | `<magpie 配置目录>/raccoon-cooldowns.json` | 熔断/限制/余额暂停落盘路径；`off` 关闭落盘 |
+| `RACCOON_LOCK_TIMEOUT_MS` | `1500` | 落盘读改写跨进程锁的等待上限 |
+| `RACCOON_CLAIM_PROXY` | （自动） | 插件传给领取子进程与 Chrome 的代理选择（`direct` 或代理 URL），跟随 magpie 代理/选项 `proxy`；一般无需手设 |
+| `RACCOON_PROXY` | 空 | 等同插件选项 `proxy`（`direct` 或代理 URL） |
+
+**其他**：`MAGPIE_CONFIG_DIR` 决定 `top-balance.json` / `cooldowns.json` 与 `plugin-auth.json` 的位置；
+领取脚本令牌可由插件经 stdin 传入（不落环境变量），手工运行时用 `RC_ACCESS_TOKEN`，
+`RC_CLAIM_TOKEN_STDIN=1` 强制读 stdin，`RC_CLAIM_TOTAL_MS` 为脚本总超时（默认 180s），
+`CHROME_PATH` 指定浏览器可执行文件，`RACCOON_OPENCODE2_SDK_VERSION` 覆盖 OpenCode 2.x 兼容层
+`@ai-sdk/openai-compatible` 的钉版。
+
+## 思考档位
+
+厂商不认 OpenAI 的 `reasoning_effort`，认私有字段 `raccoon_thinking_level`（`level_1`…`level_5`，
+各模型发布的档位不同）。档位来自目录接口 `params.raccoon_thinking`；映射规则：按编号一一对应，
+缺档向上取最近一档，最高处回落最高可用档；`off` 只对 `can_disable` 的模型有效，实际不发档位、
+交模型默认。请求里的 `reasoning_effort` 字段在已知档位时会被删除（厂商看到它会思考得更少）。
+
+## 错误码
+
+上游错误码与插件的本地分类见 [ERROR-CODES.md](ERROR-CODES.md)：登录失效 `200001`/`200003`、
+账号限制 `200109`、短限流 `200113`、模型不支持 `100004`、余额不足、安全审核拒绝、
+本地熔断/余额暂停等。
+
+## 开发与测试
+
+```powershell
+node scripts/check.mjs        # manifest / 契约真值 / 无本机路径或真令牌 / 编码门 / 文档双向覆盖
+node --test                   # 全部离线用例（mock fetch，不碰真网与真凭据）
+node scripts/sync-fallback.mjs --check   # 对照活体目录，漂移即 exit 1
+node scripts/claim-captcha.mjs --dry    # 手动跑滑块流程（只测滑块不提交）
+```
+
+CI（`.github/workflows/ci.yml`）在 ubuntu + windows 双矩阵用 Node 24 跑 `node --test` 与
+`node scripts/check.mjs`。
+
+## 发布与装机
+
+发布遵循七项门：`node scripts/verify-release.mjs <repo> <tag>`（工作树干净 / HEAD == tag commit /
+版本一致 / Release 非 draft / 远端 tag commit == HEAD / magpie 注册且 on / 装机版本 == 发布版本）。
+发布后装机：备份四份配置 → `magpie plugin rm <旧 spec>` → `magpie plugin add github:nircikt/magpie-raccoon#<新 SHA>`
+→ `magpie plugin off <spec>` + `on` → `magpie provider on raccoon` → 跑七项门 + `provider test` / 网关 SSE 活体验证。
+
+## 问题排查
+
+- **上游全 502 / `proxyconnect ECONNREFUSED`**：插件出网默认跟随宿主代理。本地代理挂掉时插件会
+  自动直连回退一次；若仍失败，给插件设 `proxy: direct`（插件选项）或 `RACCOON_PROXY=direct`。
+- **积分余额不足被反复打**：插件把它归为账号级 402 + 本地暂停（`Retry-After`），用量钩子读到
+  余额恢复后自动清除暂停；充值/次日发放后可强制 `magpie provider off raccoon` + `on`。
+- **账号被限制（200109）**：插件返回 429 + 3 小时 `Retry-After`，并把冷却写进 `raccoon-cooldowns.json`，
+  重启后仍生效。
+- **看中间过程**：`RACCOON_DEBUG=1` 后查 stderr 的 `[raccoon]` 事件（重试、熔断、限制、余额、刷新）。

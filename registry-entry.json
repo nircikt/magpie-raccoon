@@ -1,0 +1,12 @@
+{
+  "package": "@magpie-community/opencode-raccoon-auth",
+  "version": "0.4.22",
+  "name": "商汤小浣熊raccoon",
+  "providers": [
+    "raccoon"
+  ],
+  "summary": {
+    "en": "Magpie / OpenCode provider plugin for SenseTime Raccoon (xiaohuanxiong.com). Anti-throttle fork with pacing, per-account breaker, transient retry, SSE idle/total watchdogs, credit-exhaustion and account-restriction holds, bounded body reads, lossless request-body dedupe and a live model catalog with thinking levels. Browser/desktop/manual sign-in; no MCP tools.",
+    "zh": "商汤小浣熊（xiaohuanxiong.com）的 Magpie / OpenCode provider 插件：加固 fork，内置节流、按账号熔断、瞬态重试、SSE 空闲/总时长双看门狗、积分余额不足与账号限制的本地暂停（落盘）、有界错误体读取、请求体无损去重，以及实时模型目录与思考档位映射。支持浏览器回环、桌面端只读复用与手动粘贴登录；无 MCP tools。"
+  }
+}

@@ -2,6 +2,59 @@
 
 fork of `magpie-community/plugins` `packages/raccoon`（@magpie-community/opencode-raccoon-auth）。
 
+## 0.4.22 — 2026-12-22
+
+**第三十轮全量审计修复（F1–F26）+ 复核补漏（S1/M1–M4 + 12 项二轮复核）。213 条行为回归全绿，`scripts/check.mjs` CHECK PASS。**
+
+计费与账号状态：
+- 积分余额不足不再当普通 400 重试：归一 402 + `Retry-After`，写账号级 billing hold（默认 300s），
+  usage 读到余额 0 也会预暂停；余额恢复后自动清冷却（F1/F2）。
+- 200 信封 `200113` 短限流归一 429；刷新成功后仍被 `200001` 拒绝时保持 expired 语义，
+  不被 kept 覆盖；已读 Request body 明确 400，绝不发空 body（F4/F6/F7）。
+- 账号限制文案兜底识别（非 429 也认），归一 429 + 3h 休息 + 本地 hold（F8）。
+- 签到前快照失败时今日 daily_grant 兜底；`created_at` 统一折算北京日期（F9/F10）。
+
+健壮性：
+- 全接口响应有界读取（错误体 64KiB / 接口 8MiB / 目录 2MiB / 非流式改写 32MiB）+ 空闲/总时长双限时；
+  SSE 单行 carry 上限；领取脚本跨平台 Chrome 探测、进程组清理、precheck 200 信封码（F12/F13/F14/F15）。
+- 冷却落盘升级为跨进程锁内「重读-合并-写」+ 按 `at` 代际墓碑（hold/bucket 分离）+ 每次读盘，
+  旧墓碑不删新状态、旧长快照不复活、同毫秒写入也严格递增；`holdClear` 不误清 breaker，
+  `breakerReset` 不误清 hold（F25/M2）。
+- 统一账号键 `accountKeyOf`（accountId 优先，空时 token 哈希）：loader/usage/checkin/自动领取/冷却桶同键，
+  跨路 hold 真正生效；topBalance/renewed/settled/pace 等 Map/Set 全部封顶（S1/M4/F26）。
+- 代理三链路一致：Node/OpenCode 路与领取子进程都用随包 undici 的 per-request dispatcher
+  （显式代理 → `ProxyAgent`，`direct` → 直连 `Agent`），不改宿主环境/全局 dispatcher；
+  Bun 用原生 `init.proxy`；Chrome 按选择加 `--proxy-server`/`--no-proxy-server`；
+  CDP 本机回环始终直连；本地代理连接被拒自动直连回退（F5/M3）。
+- 有界读取超时用 `Promise.race`，即使上游 `cancel()` 挂起也按时抛 `TimeoutError`（M2 复核）。
+
+目录与工程：
+- 目录缺 context/output 不再编默认值；free 模型无 effective 倍率按 0；兜底表与实时目录字段对齐（F17）。
+- 客户端版本头/限制时长可配置；调试日志脱敏；单次 parse/stringify 的请求体整形与两步等价（F16/F23/F24）。
+- `scripts/verify-release.mjs` 发布七项门、`ERROR-CODES.md` 随包发布、README 双向覆盖全部环境变量、
+  编码门（U+FFFD/控制字符）纳入 CI；领取令牌改走 stdin，不落子进程环境变量（F19/F21/F26）。
+
+二轮复核补漏（独立代码审查 + 真 undici/真盘探针）：
+- 冷却写盘异常（目录被占/磁盘满/只读）不再把正常 200 变成 fetch throw；临时文件失败即清（R1）。
+- `breakerReset` 只清 breaker，不再误清活跃 hold；短 billing hold 不改写更长的 restricted hold 原因，
+  usage 不会把尚未解除的 3h 账号限制按余额恢复提前清掉（R2/R6）。
+- 冷却「读盘合并 → 修改 → 写盘」整体移入跨进程文件锁，`at` 在锁内基于最新盘态生成；
+  锁竞争下后写不再被旧快照吞掉，锁超时/写失败仅保留内存态（R8）。
+- Node 默认代理选项真正跟随 `HTTP(S)_PROXY` 并遵守 `NO_PROXY`；undici `fetch failed` 的
+  `cause` 链（`ECONNREFUSED 127.0.0.1:<代理端口>`）也能识别为本地代理故障并直连回退一次；
+  目标站点自己的 ECONNREFUSED 不会误重发（R3/R4）。
+- 活跃 billing hold 期间强制新鲜 usage 查询，60s 旧缓存（`available>0`）不能提前清 hold（R7）。
+- 流式请求不再预读误标 `text/plain` 的 200 响应（避免首帧卡到 64KiB/EOF/60s）；非流式 text/plain
+  信封仍归一（R5）。
+- SSE carry 上限按 UTF-8 字节计，并覆盖「同一 chunk 把超长行补完且带换行」的完整行（R9）。
+- 领取脚本 POSIX 超时先 SIGTERM 进程组让钩子清理 Chrome/profile，2s 后仍活才 SIGKILL；
+  Windows profile 兜底同时识别 Edge；父进程 POSIX 下 detached 启动脚本（R10）。
+- `scripts/check.mjs` 相对依赖解析补上 CJS `require()` 与目录 index.*；`verify-release.mjs`
+  支持带点仓库名、POSIX 本地路径，直连 gh 失败时带原代理重试（R11/R12）。
+- 兜底模型表用 2026-12-22 活体目录重生成：11 模型，`sync-fallback --check` 差异 0（F17 跟进）。
+
+---
+
 ## 0.4.21 — 2026-12-12
 
 **第二十轮自检：领取脚本不再把别的 provider 的 token 当 raccoon 凭据发出去。**

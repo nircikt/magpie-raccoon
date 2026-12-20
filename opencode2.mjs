@@ -15,9 +15,8 @@
 // (2.x's sdk hook doesn't carry the session), magpie's usage and checkin,
 // tools and events.
 //
-// scripts/opencode2.mjs is the one copy that is edited. Every package that
-// has it carries the same bytes as packages/<name>/opencode2.mjs, and
-// scripts/check.mjs fails when a copy differs.
+// F22：本 fork 只有这一份 opencode2.mjs（社区 monorepo 的 scripts/opencode2.mjs
+// 规范副本不在本仓库），直接改这里；没有第二份副本需要比对。
 
 import { readFileSync } from "node:fs"
 import * as v1 from "./opencode.mjs"
@@ -33,9 +32,14 @@ const PLACEHOLDER = "opencode2-v1-key"
 // swapping @ai-sdk/* for its native providers, which never call the sdk
 // hook below; openai-compatible's is the one 2.x ships, the others are AI
 // SDK v6's dist-tag, the line 2.x's bridge runs.
+// F22：@ai-sdk/openai-compatible 的 2.x 版本钉可用 RACCOON_OPENCODE2_SDK_VERSION 覆盖，
+// 宿主升级 2.x 自带的 aisdk 版本后无需改源码即可对齐。
 export function packageOf(npm) {
   const name = npm || "@ai-sdk/openai-compatible"
-  if (name === "@ai-sdk/openai-compatible") return "aisdk:@ai-sdk/openai-compatible@2.0.41"
+  if (name === "@ai-sdk/openai-compatible") {
+    const pin = String(process.env.RACCOON_OPENCODE2_SDK_VERSION ?? "").trim() || "2.0.41"
+    return `aisdk:@ai-sdk/openai-compatible@${pin}`
+  }
   if (/^@ai-sdk\/[^/@]+$/.test(name)) return `aisdk:${name}@ai-v6`
   return `aisdk:${name}`
 }

@@ -28,12 +28,58 @@ import { basename, join } from "node:path"
 import { createServer } from "node:net"
 import { pathToFileURL } from "node:url"
 import { fileURLToPath } from "node:url"
+import { readTextLimited } from "../resilience.mjs"
+import { fetch as undiciFetch, ProxyAgent, Agent } from "../vendor/undici/index.js"
 
-const ORIGIN = "https://xiaohuanxiong.com"
-const SCENE_ID = "1pkmy0x3"
-const PREFIX = "hk1r5l"
-const SDK_URL = "https://o.alicdn.com/captcha-frontend/aliyunCaptcha/AliyunCaptcha.js"
-const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36"
+// F16：站点 / 验证码场景 / UA 都可被环境变量覆盖（厂商改版只改配置不改代码）。
+const envText = (name, fallback) => {
+  const v = String(process.env[name] ?? "").trim()
+  return v || fallback
+}
+const ORIGIN = envText("RACCOON_CLAIM_ORIGIN", envText("RACCOON_MAIN_SITE_URL", "https://xiaohuanxiong.com")).replace(/\/+$/, "")
+const SCENE_ID = envText("RACCOON_CLAIM_SCENE_ID", "1pkmy0x3")
+const PREFIX = envText("RACCOON_CLAIM_PREFIX", "hk1r5l")
+const SDK_URL = envText("RACCOON_CLAIM_SDK_URL", "https://o.alicdn.com/captcha-frontend/aliyunCaptcha/AliyunCaptcha.js")
+const DEFAULT_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36"
+const uaOf = () => envText("RACCOON_CLAIM_UA", DEFAULT_UA)
+
+// M3：厂商请求走与插件同款 per-request dispatcher（显式代理或直连），
+// CDP 本机回环仍用全局 fetch，绝不被代理接管。Node 22+ 由随包 undici 提供。
+const claimProxy = String(process.env.RACCOON_CLAIM_PROXY || "").trim()
+let claimDispatcher = null
+let claimDispatcherReady = false
+function claimDispatcherOf() {
+  if (claimDispatcherReady) return claimDispatcher
+  claimDispatcherReady = true
+  if (!claimProxy) return null
+  try {
+    claimDispatcher = claimProxy === "direct" ? new Agent() : new ProxyAgent(claimProxy)
+  } catch (e) {
+    log("代理配置无效，退回宿主 fetch：" + String(e?.message || e))
+    claimDispatcher = null
+  }
+  return claimDispatcher
+}
+const vendorFetch = (input, init = {}) => {
+  const d = claimDispatcherOf()
+  return d ? undiciFetch(input, { ...init, dispatcher: d }) : globalThis.fetch(input, init)
+}
+
+// M1/L3：子进程读响应同样限量限时（最多 cap 字节，空闲 5s / 总 20s）
+async function readJsonBounded(res, cap = 256 * 1024) {
+  // 测试替身 / 无流响应（只有 json()）：走 json() 并做体积检查
+  if (!res || typeof res.body?.getReader !== "function") {
+    if (typeof res?.json === "function") {
+      const obj = await res.json()
+      if (Buffer.byteLength(JSON.stringify(obj ?? null)) > cap) throw new Error(`响应体超过 ${cap} 字节上限`)
+      return obj
+    }
+    return null
+  }
+  const { text, truncated } = await readTextLimited(res, cap, { idleMs: 5000, totalMs: 20000 })
+  if (truncated) throw new Error(`响应体超过 ${cap} 字节上限`)
+  return JSON.parse(text)
+}
 
 const arg = (name, dflt = null) => {
   const hit = process.argv.slice(2).find((a) => a === `--${name}` || a.startsWith(`--${name}=`))
@@ -55,6 +101,23 @@ function normalizeToken(raw) {
 
 function accessToken() {
   if (process.env.RC_ACCESS_TOKEN) return normalizeToken(process.env.RC_ACCESS_TOKEN)
+  // F26：插件通过 stdin 传令牌（不再放子进程环境变量）。仅当 RC_CLAIM_TOKEN_STDIN=1
+  // 时才读 stdin，手工在终端运行时不会阻塞等待输入。
+  if (process.env.RC_CLAIM_TOKEN_STDIN === "1") {
+    try {
+      const raw = readFileSync(0, "utf8").trim()
+      if (raw) {
+        if (raw.startsWith("{")) {
+          const obj = JSON.parse(raw)
+          const t = normalizeToken(obj?.access_token ?? obj?.accessToken ?? "")
+          if (t) return t
+        } else {
+          const t = normalizeToken(raw)
+          if (t) return t
+        }
+      }
+    } catch {}
+  }
   const home = process.env.USERPROFILE || process.env.HOME || ""
   const configDir = process.env.MAGPIE_CONFIG_DIR || join(home, ".config/magpie")
   const file = join(configDir, "plugin-auth.json")
@@ -88,14 +151,30 @@ function accessToken() {
 
 // ---------- 浏览器 ----------
 function chromePath() {
-  const cands = [
-    process.env.CHROME_PATH,
+  // F14：跨平台候选——Windows / macOS / Linux 都列（以前只列 Windows，非 Windows
+  // 只能靠 CHROME_PATH，自动领取等于不可用）。
+  const win = [
     join(process.env.PROGRAMFILES || "C:/Program Files", "Google/Chrome/Application/chrome.exe"),
     join(process.env["PROGRAMFILES(X86)"] || "C:/Program Files (x86)", "Google/Chrome/Application/chrome.exe"),
     join(process.env.LOCALAPPDATA || "", "Google/Chrome/Application/chrome.exe"),
     join(process.env.PROGRAMFILES || "C:/Program Files", "Microsoft/Edge/Application/msedge.exe"),
     join(process.env["PROGRAMFILES(X86)"] || "C:/Program Files (x86)", "Microsoft/Edge/Application/msedge.exe"),
-  ].filter(Boolean)
+  ]
+  const mac = [
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+    "/Applications/Chromium.app/Contents/MacOS/Chromium",
+  ]
+  const linux = [
+    "/usr/bin/google-chrome",
+    "/usr/bin/google-chrome-stable",
+    "/usr/bin/chromium",
+    "/usr/bin/chromium-browser",
+    "/snap/bin/chromium",
+    "/usr/bin/microsoft-edge",
+    "/usr/bin/microsoft-edge-stable",
+  ]
+  const cands = [process.env.CHROME_PATH, ...(process.platform === "win32" ? win : process.platform === "darwin" ? mac : linux)].filter(Boolean)
   return cands.find((p) => existsSync(p))
 }
 
@@ -130,6 +209,9 @@ async function killChromeTree(proc) {
         p.on("error", res)
       } catch { res() }
     })
+  } else if (proc.pid) {
+    // F14：POSIX 下 detached 启动让 Chrome 成为进程组长，kill(-pid) 杀整棵树
+    try { process.kill(-proc.pid, "SIGKILL") } catch {}
   }
   try { proc.kill() } catch {}
   await waitExit(proc)
@@ -165,11 +247,17 @@ function sweepStaleProfiles(maxAgeMs = 1_800_000) {
 function killSync(proc, profile) {
   if (process.platform === "win32" && profile) {
     const token = basename(profile)
-    const ps = `Get-CimInstance Win32_Process -Filter "Name='chrome.exe'" | Where-Object { $_.CommandLine -like '*${token}*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }`
+    // F14 复核：chromePath() 同时支持 Edge，按 profile 兜底不能只筛 chrome.exe
+    const ps = `Get-CimInstance Win32_Process | Where-Object { ($_.Name -eq 'chrome.exe' -or $_.Name -eq 'msedge.exe') -and $_.CommandLine -like '*${token}*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }`
     try { spawnSync("powershell", ["-NoProfile", "-NonInteractive", "-Command", ps], { windowsHide: true, stdio: "ignore", timeout: 15000 }) } catch {}
   }
   if (proc?.pid && process.platform === "win32") {
     try { spawnSync("taskkill", ["/PID", String(proc.pid), "/T", "/F"], { windowsHide: true, stdio: "ignore", timeout: 10000 }) } catch {}
+  }
+  if (proc?.pid && process.platform !== "win32") {
+    // F14：exit 钩子里同样按进程组杀（同步），避免孤儿 Chrome 锁住 profile 目录
+    try { process.kill(-proc.pid, "SIGKILL") } catch {}
+    try { proc.kill("SIGKILL") } catch {}
   }
 }
 
@@ -197,15 +285,22 @@ async function launchChrome() {
     "--no-first-run", "--no-default-browser-check", "--disable-popup-blocking",
     "--disable-backgrounding-occluded-windows", "--disable-renderer-backgrounding",
     "--disable-background-timer-throttling", "--disable-features=CalculateNativeWinOcclusion",
+    ...(process.platform === "linux" ? ["--disable-dev-shm-usage"] : []),
+    // M3：显式代理时 Chrome 不会读 HTTPS_PROXY；direct 时加 --no-proxy-server 绕过系统代理
+    ...(String(process.env.RACCOON_CLAIM_PROXY || "").trim() === "direct"
+      ? ["--no-proxy-server"]
+      : String(process.env.RACCOON_CLAIM_PROXY || "").trim()
+        ? [`--proxy-server=${String(process.env.RACCOON_CLAIM_PROXY).trim()}`]
+        : []),
     "--window-position=-2400,0", "--window-size=520,900",
     "about:blank",
-  ], { stdio: "ignore", detached: false })
+  ], { stdio: "ignore", detached: process.platform !== "win32" })
   guardProfileCleanup(profile, proc)
   for (let i = 0; i < 100; i++) {
     await sleep(150)
     try {
       const r = await fetch(`http://127.0.0.1:${port}/json/version`)
-      if (r.ok) return { port, proc, profile, wsUrl: (await r.json()).webSocketDebuggerUrl }
+      if (r.ok) return { port, proc, profile, wsUrl: (await readJsonBounded(r, 64 * 1024)).webSocketDebuggerUrl }
     } catch {}
   }
   throw new Error("浏览器调试端口没起来")
@@ -225,9 +320,9 @@ class Cdp {
     m.error ? rej(new Error(m.error.message)) : res(m.result)
   }
   static async open(httpBase) {
-    const list = await (await fetch(`${httpBase}/json/list`)).json()
+    const list = await readJsonBounded(await fetch(`${httpBase}/json/list`))
     let page = list.find((t) => t.type === "page")
-    if (!page) page = await (await fetch(`${httpBase}/json/new?about:blank`, { method: "PUT" })).json()
+    if (!page) page = await readJsonBounded(await fetch(`${httpBase}/json/new?about:blank`, { method: "PUT" }))
     const ws = new WebSocket(page.webSocketDebuggerUrl)
     await new Promise((res, rej) => { ws.onopen = res; ws.onerror = () => rej(new Error("ws 连接失败")) })
     const c = new Cdp(ws)
@@ -367,19 +462,19 @@ async function solveSlider(cdp, { seed = Date.now() } = {}) {
 // 提交前先验令牌：令牌失效时整条链路要白烧 40 秒起浏览器 + 过滑块，最后才 401。
 // 一次 setting_info 就能提前判定（顺手还能知道今天到底能不能领）。
 async function precheck(token) {
-  const r = await fetch(`${ORIGIN}/api/web/office/v3/setting_info`, {
+  const r = await vendorFetch(`${ORIGIN}/api/web/office/v3/setting_info`, {
     // 第十六轮：无超时的 fetch 在网络黑洞下会挂满 180s 看门狗才死，
     // 报错还只是「总超时」看不出卡在哪。20s 单独封顶，失败原因直指预检。
     signal: AbortSignal.timeout(20_000),
     headers: {
       "X-Raccoon-Language": "zh",
       Authorization: `Bearer ${token}`,
-      "User-Agent": UA,
+      "User-Agent": uaOf(),
       Origin: ORIGIN,
       Referer: `${ORIGIN}/work/home`,
     },
   })
-  const body = await r.json().catch(() => null)
+    const body = await readJsonBounded(r).catch(() => null)
   const daily = body?.data?.daily_point_claim ?? null
   return { status: r.status, code: body?.code, biz: body?.biz_code, message: body?.message, daily }
 }
@@ -399,25 +494,26 @@ function claimVerdict(status, body) {
   return { claimed, ok, captchaAccepted }
 }
 
-async function claim(token, captchaParam, { dry = false } = {}) {
+async function claim(token, captchaParam, { dry = false, ua = "" } = {}) {
+  const uaHeader = ua || uaOf()
   const H = {
     "Content-Type": "application/json",
     "X-Raccoon-Language": "zh",
     Authorization: `Bearer ${token}`,
-    "User-Agent": UA,
+    "User-Agent": uaHeader,
     Origin: ORIGIN,
     Referer: `${ORIGIN}/work/home`,
   }
   const post = async (path, body) => {
-    const r = await fetch(ORIGIN + path, { method: "POST", headers: H, body: JSON.stringify(body), signal: AbortSignal.timeout(20_000) })
-    return { status: r.status, body: await r.json().catch(() => null) }
+    const r = await vendorFetch(ORIGIN + path, { method: "POST", headers: H, body: JSON.stringify(body), signal: AbortSignal.timeout(20_000) })
+    return { status: r.status, body: await readJsonBounded(r).catch(() => null) }
   }
   const prep = await post("/api/web/points/v2/daily-claim/prepare", {})
   // setting_info 只是旁证：网络抖一下不该让「滑块已经过了」的这次提交白扔。
   let setting = null
   try {
-    const st = await fetch(`${ORIGIN}/api/web/office/v3/setting_info`, { signal: AbortSignal.timeout(20_000), headers: { "X-Raccoon-Language": "zh", Authorization: `Bearer ${token}`, "User-Agent": UA } })
-    setting = await st.json().catch(() => null)
+  const st = await vendorFetch(`${ORIGIN}/api/web/office/v3/setting_info`, { signal: AbortSignal.timeout(20_000), headers: { "X-Raccoon-Language": "zh", Authorization: `Bearer ${token}`, "User-Agent": uaHeader } })
+    setting = await readJsonBounded(st).catch(() => null)
   } catch {}
   const out = {
     prepare: { status: prep.status, code: prep.body?.code, biz: prep.body?.biz_code, points: prep.body?.data?.points, businessDate: prep.body?.data?.business_date },
@@ -460,6 +556,18 @@ function precheckVerdict(pc) {
   if (pc.status !== 200) {
     return { stop: true, ok: false, reason: `预检失败（HTTP ${pc.status}），跳过自动领取` }
   }
+  // F15：HTTP 200 但信封业务码非成功（如 200001 登录过期）——旧代码只看 status
+  // 就放行，白起有头 Chrome + 过滑块 ~40s 才在 prepare 撞 401。这里先停手。
+  const rawCode = pc.code
+  if (rawCode !== undefined && rawCode !== null && String(rawCode).trim() !== "") {
+    const s = String(rawCode).trim()
+    if (!(s === "0" || s === "200" || s === "ok" || s === "OK")) {
+      if (s === "200109") return { stop: true, ok: false, reason: "账号被厂商临时限制（200109），跳过自动领取" }
+      if (s === "200113") return { stop: true, ok: false, reason: "厂商限流（200113），跳过自动领取，稍后再试" }
+      if (s === "200001" || s === "200003") return { stop: true, ok: false, reason: `登录态已过期（${s}），请重新登录后再领取` }
+      return { stop: true, ok: false, reason: `预检返回业务码 ${s}，跳过自动领取` }
+    }
+  }
   // 活动关掉了就没有 claimable 可言，别为它起浏览器
   if (pc.daily && pc.daily.enabled === false) {
     return { stop: true, ok: false, reason: "每日积分活动未开启，跳过自动领取" }
@@ -475,6 +583,18 @@ function precheckVerdict(pc) {
 function assertRuntime() {
   if (typeof WebSocket !== "function") {
     throw new Error(`需要 Node 22+（内置 WebSocket），当前是 ${process.version}；可用 RACCOON_NODE 指定较新的 node`)
+  }
+}
+
+// F16：真实浏览器的 UA 从 CDP /json/version 读（与启动的 Chrome 版本一致），
+// 不再让 API 调用顶着硬编码的假版本号；读不到才退回 env/默认值。
+async function browserUa(httpBase) {
+  try {
+    const r = await fetch(`${httpBase}/json/version`, { signal: AbortSignal.timeout(5000) })
+    const j = await readJsonBounded(r, 64 * 1024)
+    return typeof j?.["User-Agent"] === "string" ? j["User-Agent"] : ""
+  } catch {
+    return ""
   }
 }
 
@@ -501,6 +621,7 @@ async function main() {
     log(`调试端口 ${browser.port}`)
   }
   const cdp = await Cdp.open(httpBase)
+  const liveUa = await browserUa(httpBase)
   const result = { steps: [] }
   try {
     await cdp.send("Page.enable")
@@ -521,7 +642,7 @@ async function main() {
     if (!solved.param) { result.ok = false; result.reason = `滑块未通过（${solved.verifyCode}）`; return result }
 
     log("提交领取…")
-    result.claim = await claim(token, solved.param, { dry })
+    result.claim = await claim(token, solved.param, { dry, ua: liveUa })
     result.ok = dry ? true : !!result.claim.ok
     return result
   } finally {
@@ -562,4 +683,4 @@ if (isMain) {
       process.exit(1)
     })
 }
-export { solveSlider, claim, trajectory, sweepStaleProfiles, normalizeToken, accessToken, precheck, assertRuntime, precheckVerdict, claimVerdict, Cdp }
+export { solveSlider, claim, trajectory, sweepStaleProfiles, normalizeToken, accessToken, precheck, assertRuntime, precheckVerdict, claimVerdict, Cdp, chromePath, browserUa }

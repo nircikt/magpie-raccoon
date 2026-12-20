@@ -203,7 +203,7 @@ test("N：流式请求出网带 Accept: text/event-stream，非流式仍是 appl
   }
 })
 
-test("O：入参 Request 的 body 已被读走时不抛异常（原 clone() 直接 TypeError）", async () => {
+test("O：入参 Request 的 body 已被读走时不抛异常（第三十轮 F7：明确 400，绝不发空 body 的 POST）", async () => {
   cleanEnv()
   const h = await loaderOf(
     async () => new Response(JSON.stringify({ id: "x", choices: [] }), { status: 200, headers: { "content-type": "application/json" } }),
@@ -213,7 +213,11 @@ test("O：入参 Request 的 body 已被读走时不抛异常（原 clone() 直�
     const req = chatReq(false)
     await req.text() // 消费掉 body
     const res = await h.send(req, {})
-    assert.equal(res.status, 200, "不能因为 clone 失败就把请求打成异常")
+    // 0.4.22 起：旧行为「当没有 body 继续发」会让上游收到无 body 的 POST（静默丢请求体），
+    // 现在明确返回 400 可读错误，且不出网。
+    assert.equal(res.status, 400, "已消费的 Request body 不能静默发成空 body")
+    const body = await res.json()
+    assert.equal(body.error.code, "raccoon_request_body_unreadable")
   } finally {
     h.restore()
   }
