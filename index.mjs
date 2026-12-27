@@ -497,11 +497,14 @@ function jwtExpiryMs(token) {
 // 对「格式合法但不是 refresh_token」和「refresh 真被撤销」返回同一个 code 200003，
 // 插件没法靠错误码区分，只能本地先判定这枚 refresh 到底能不能拿去换。
 //
-// 实测的坏槽位：本机 plugin-auth.json 里 raccoon 槽 access === refresh（各 432B
-// JWT，claims 逐字段相同，jti 前缀 ak- = access key）。全库 129 个凭证槽里只有
-// raccoon / probe-signin / muse-web 三个 provider 是这种形状 —— 宿主在插件返回
-// type:"success" 而 refresh 为空串时，会拿 access 把 refresh 槽补满。插件里任何一处
-// 都没有把 access 写进 refresh（git 历史亦然），所以这是宿主/适配层的通用行为。
+// 真因（2026-12-28 用回环授权码实登录一次，直接看 login_with_authorization_code 的
+// 响应）：上游把**同一枚令牌**同时放进 access_token 和 refresh_token 两个字段 ——
+// 各 432B、claims 逐字段相同、jti 前缀都是 ak-（access key）、exp 相同（30 天）。
+// 也就是说这个站点根本没有可续期的 refresh_token，所谓「刷新」永远只能拿到 401。
+// 次要来源：宿主在插件返回 type:"success" 而 refresh 为空串时会拿 access 补槽
+//（本机 129 个凭证槽里 probe-signin / muse-web 是这种形状）。两条路径结果一样：
+// 槽里的 refresh 就是 access 本身。插件里任何一处都没有把 access 写进 refresh
+//（git 历史亦然）。
 //
 // 后果：拿补出来的值去刷新必然 401 → 旧代码把它当「登录失效」 → 反复把人踢下线，
 // 而每轮都要先花掉一次跨进程锁和一次可能 30 秒超时的网络请求。

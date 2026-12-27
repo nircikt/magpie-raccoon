@@ -2,6 +2,12 @@
 
 fork of `magpie-community/plugins` `packages/raccoon`（@magpie-community/opencode-raccoon-auth）。
 
+## 0.4.24 — 2026-12-28
+
+**文档更正（无行为变更）：`authorization verify failed` 的真因是上游根本不发 refresh_token。**
+
+回环授权码实登录一次后的取证：`login_with_authorization_code` 返回的 `refresh_token` 与 `access_token` 逐字节相同（432B、claims 全部相同、`jti` 前缀都是 `ak-`、`exp` 同为 30 天后）。0.4.23 里「宿主把 access 补进空 refresh 槽」的推测在本站点上不成立（那是 `probe-signin` / `muse-web` 那种 provider 的形状）。0.4.23 的 `refreshUsable` 判定与此结论一致：槽里的 refresh 等于 access 就永不调用 `/refresh`，按 access-only 工作，30 天后明确报「请重新登录」。注释与 CHANGELOG 已据实更正，代码零改动。
+
 ## 0.4.23 — 2026-12-28
 
 **修复「refresh_token 槽被 access_token 填满」导致的反复掉线（401 `authorization verify failed`）。208 条行为回归全绿（含 8 条新增），`scripts/check.mjs` CHECK PASS。**
