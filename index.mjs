@@ -484,6 +484,41 @@ function jwtExpiryMs(token) {
   return Number.isFinite(exp) && exp > 0 ? exp * 1000 : 0
 }
 
+// ---- refresh_token 能不能拿去换 -------------------------------------------------
+//
+// 商汤小浣熊的 /api/web/auth/v1/refresh 只认真正的 refresh_token。2026-12-28 实测
+// （经本机代理的只读探针）：
+//   提交 access_token   → 401 AUTH_AUTHORIZATION_VERIFY_FAILED
+//                         "authorization verify failed"
+//   提交空值 / 垃圾串    → 400 COMMON_INVALID_ARGUMENT
+//                         "param token invalid format invalid"
+//   提交伪造 iss 的 JWT  → 400 "param payload iss invalid invalid"
+// 也就是说参数名、header、body 编码都没问题，401 只说明「这枚令牌不会被接受」。而上游
+// 对「格式合法但不是 refresh_token」和「refresh 真被撤销」返回同一个 code 200003，
+// 插件没法靠错误码区分，只能本地先判定这枚 refresh 到底能不能拿去换。
+//
+// 实测的坏槽位：本机 plugin-auth.json 里 raccoon 槽 access === refresh（各 432B
+// JWT，claims 逐字段相同，jti 前缀 ak- = access key）。全库 129 个凭证槽里只有
+// raccoon / probe-signin / muse-web 三个 provider 是这种形状 —— 宿主在插件返回
+// type:"success" 而 refresh 为空串时，会拿 access 把 refresh 槽补满。插件里任何一处
+// 都没有把 access 写进 refresh（git 历史亦然），所以这是宿主/适配层的通用行为。
+//
+// 后果：拿补出来的值去刷新必然 401 → 旧代码把它当「登录失效」 → 反复把人踢下线，
+// 而每轮都要先花掉一次跨进程锁和一次可能 30 秒超时的网络请求。
+//
+// 判定只认确定性证据（避免误杀真正的 refresh_token）：
+//   · 空值           —— 没有 refresh；
+//   · 与 access 全等 —— 同一枚令牌被放进两个槽。
+// 其余一律当可用、交给上游判：真令牌不能因为形状像 access 就在本地被拒，那会把
+// 每 30 天一次的自动续期变成强制重登。
+function refreshUsable(refresh, access) {
+  const r = stripBearer(refresh)
+  if (!r) return false
+  const a = stripBearer(access)
+  if (a && r === a) return false
+  return true
+}
+
 function hexIdToDecimal(val) {
   const raw = String(val ?? "").trim().replace(/^0x/i, "")
   if (!raw || !/^[0-9a-fA-F]+$/.test(raw)) return ""
@@ -703,7 +738,11 @@ async function callRefreshApi(refreshToken) {
     if (c === 200001 || c === 200003) err.signIn = "expired"
     throw err
   }
-  const refresh = stripBearer(data?.refresh_token) || refreshToken
+  // 只收真 refresh_token：上游偶尔把同一枚 access 也塞进 refresh_token 字段
+  // （或宿主补过槽），存回去等于把下一轮刷新也毁了 —— 宁可继续用这枚刚被上游
+  // 接受过的旧值。
+  const fresh = stripBearer(data?.refresh_token)
+  const refresh = refreshUsable(fresh, access) ? fresh : refreshToken
   const expires = jwtExpiryMs(access)
   const claims = decodeJwtClaims(access)
   const uid = extractUserId(claims)
@@ -807,7 +846,11 @@ async function currentAuth(client, auth, force = false) {
   }
 
   let a = { ...auth }
-  for (let i = 0; i < 8 && a.refresh; i++) {
+  // 宿主的 refresh 槽可能被 access 填满（见 refreshUsable）：那种值换不回令牌，
+  // 只当「没有 refresh_token」处理，别拿它每轮去撞上游换回一个 401。
+  const canRenew = refreshUsable(a.refresh, a.access)
+  if (a.refresh && !canRenew) dbg("refresh_slot_unusable", { shape: "same-as-access" })
+  for (let i = 0; i < 8 && canRenew; i++) {
     const d = renewed.get(a.refresh)
     if (!d || Date.now() - d.at >= KEEP_RENEWED_MS) break
     a = { ...a, ...d.next }
@@ -822,9 +865,15 @@ async function currentAuth(client, auth, force = false) {
     }
     return { a, didRenew: alreadyRenewed }
   }
-  if (!a.refresh) {
+  if (!canRenew) {
     if (!force && a.access && (!a.expires || Date.now() < a.expires)) return { a, didRenew: alreadyRenewed }
-    const err = new Error("商汤小浣熊登录态已过期且无 refresh_token，请重新登录")
+    // 两种「续不了期」分开说：被宿主补成 access 的槽位说明这份登录是 access-only
+    //（粘贴令牌 / 上游没给 refresh_token），用户需要的是重新走一次浏览器登录。
+    const err = new Error(
+      a.refresh
+        ? "商汤小浣熊登录态无法续期：存着的 refresh_token 与 access_token 是同一枚令牌（不是真的刷新令牌），请重新登录"
+        : "商汤小浣熊登录态已过期且无 refresh_token，请重新登录",
+    )
     err.signIn = "expired"
     throw err
   }
@@ -2554,9 +2603,16 @@ async function toSuccessAuth(access, refresh, extra = {}) {
   const name = extractDisplayName(claims)
   const expires = jwtExpiryMs(access)
   const phone = await accountPhoneOf(access)
+  // 存下来的 refresh 必须是真刷新令牌：宿主在 refresh 为空串时会把 access 补进这个
+  // 槽（见 refreshUsable 的实测），补出来的值拿去刷新必得 401 —— 与其存一枚注定
+  // 换不回令牌的值，不如留空，让读的时候按「access-only」走（access 有效期内照常用，
+  // 过期就明确报需要重新登录，而不是每轮 401 一轮）。
+  const rt = stripBearer(refresh)
+  const keepRefresh = refreshUsable(rt, access)
+  if (rt && !keepRefresh) dbg("signin_refresh_equals_access", { dropped: true })
   return {
     access,
-    refresh: refresh || "",
+    refresh: keepRefresh ? rt : "",
     expires,
     // accountId is the account's identity in magpie (its user-set name, proxy,
     // model picks and a gateway key's list hang off it), so it stays what main
@@ -2872,7 +2928,9 @@ export const RaccoonAuthPlugin = async ({ client, magpie } = {}, options = {}) =
       ],
       async refresh(auth) {
         if (auth?.type !== "oauth" || !auth.access || auth.source === "desktop") return undefined
-        if (!auth.refresh) return undefined
+        // 槽里的 refresh 与 access 同一枚时换不回令牌（见 refreshUsable）：直接交回
+        // undefined，让宿主按「续期不了」处理，而不是每轮抛一次 401 文案。
+        if (!refreshUsable(auth.refresh, auth.access)) return undefined
         // 续期失败 ≠ 账号坏（skill A5/A6）：只有终局 expired 才抛给宿主；
         // 429/5xx/网络抖动保留旧 token 返 undefined，宿主下次 lead 再试。
         // 原来裸抛瞬态错误，宿主可能据此停续期甚至误判账号状态。
@@ -3073,7 +3131,7 @@ export const RaccoonAuthPlugin = async ({ client, magpie } = {}, options = {}) =
               // 200 + JSON 业务信封归一（code!==0 → 真实错误状态码）
               res = await normalizeEnvelope(res, { textPlain: !wantsStream })
 
-              if (res.status === 401 && a.refresh && a.source !== "desktop" && !didRenew) {
+              if (res.status === 401 && refreshUsable(a.refresh, a.access) && a.source !== "desktop" && !didRenew) {
                 let refreshed = false
                 try {
                   const retryAuth = await currentAuth(client, a, true)
@@ -3218,7 +3276,7 @@ export const RaccoonAuthPlugin = async ({ client, magpie } = {}, options = {}) =
           try {
             result = await cachedQueryUsage(a.access, usageAccount(a))
           } catch (e) {
-            if (isExpiredError(e) && a.refresh && a.source !== "desktop") {
+            if (isExpiredError(e) && refreshUsable(a.refresh, a.access) && a.source !== "desktop") {
               const retryAuth = await currentAuth(client, a, true)
               a = retryAuth.a
               didRenew = true
@@ -3275,7 +3333,7 @@ export const RaccoonAuthPlugin = async ({ client, magpie } = {}, options = {}) =
           try {
             return settle(await performCheckIn(a, saveAuth))
           } catch (e) {
-            if (isExpiredError(e) && a.refresh && a.source !== "desktop") {
+            if (isExpiredError(e) && refreshUsable(a.refresh, a.access) && a.source !== "desktop") {
               ;({ a } = await currentAuth(client, a, true))
               return settle(await performCheckIn(a, saveAuth))
             }
@@ -3338,6 +3396,7 @@ export const _internal = {
   desktopAuthPath,
   desktopAuthCandidates,
   sameAccount,
+  refreshUsable,
   stripBearer,
   maskPhone,
   decodeJwtClaims,

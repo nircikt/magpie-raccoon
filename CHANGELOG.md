@@ -2,6 +2,15 @@
 
 fork of `magpie-community/plugins` `packages/raccoon`（@magpie-community/opencode-raccoon-auth）。
 
+## 0.4.23 — 2026-12-28
+
+**修复「refresh_token 槽被 access_token 填满」导致的反复掉线（401 `authorization verify failed`）。208 条行为回归全绿（含 8 条新增），`scripts/check.mjs` CHECK PASS。**
+
+- 根因：本机 `plugin-auth.json` 的 raccoon 槽 `access === refresh`（432B JWT、claims 完全相同、`jti` 前缀 `ak-`）；全库 129 槽中仅 `raccoon` / `probe-signin` / `muse-web` 三个 provider 同形，确认是宿主在插件返回 `type:"success"` 且 `refresh` 为空串时拿 access 补槽。只读探针实测 `/api/web/auth/v1/refresh` 提交该值返回 401 `AUTH_AUTHORIZATION_VERIFY_FAILED`（`authorization verify failed`），空值/垃圾串返回 400 `COMMON_INVALID_ARGUMENT`，伪造 iss 的 JWT 返回 400 `payload iss invalid` —— 请求形状无误，失败纯粹因为提交的是 access token。上游对「格式合法但不是 refresh_token」与「真的 refresh 已撤销」返回同一个 `200003`，插件必须本地判定。
+- 新增 `refreshUsable(refresh, access)`：只拒确定性坏槽（空值、与 access 逐字节相同，含 Bearer 前缀变体），其余一律放行交给上游判，避免误杀真 refresh_token。
+- `toSuccessAuth` / `callRefreshApi` / `credentialOf`（OpenCode 2.x 兼容层）一律不把与 access 相同的令牌存进 refresh 槽；刷新响应若返回相同值则保留旧 refresh。
+- `currentAuth` / `auth.refresh` / loader 的 401 分支 / usage / checkin 全部改用 `refreshUsable`：坏槽位零次 `/refresh` 调用，有效期内照常对话，过期时明确收敛为一次「不是真的刷新令牌，请重新登录」，不再每轮撞 401 弹「刷新 Token 失败」toast。
+
 ## 0.4.22 — 2026-12-22
 
 **第三十轮全量审计修复（F1–F26）+ 复核补漏（S1/M1–M4 + 12 项二轮复核）。213 条行为回归全绿，`scripts/check.mjs` CHECK PASS。**

@@ -20,6 +20,7 @@
 
 import { readFileSync } from "node:fs"
 import * as v1 from "./opencode.mjs"
+import { _internal } from "./index.mjs"
 
 const pkg = JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf8"))
 
@@ -115,11 +116,15 @@ export function credentialOf(methodID, r) {
   const saved = json(v1Saved(r))
   if (saved.type === "api")
     return { type: "oauth", methodID, access: String(saved.key ?? ""), refresh: "", expires: 0, metadata: { v1: saved } }
+  const access = String(saved.access ?? "")
+  const refresh = String(saved.refresh ?? "")
   return {
     type: "oauth",
     methodID,
-    access: String(saved.access ?? ""),
-    refresh: String(saved.refresh ?? ""),
+    access,
+    // 只交出真 refresh_token：与 access 是同一枚的值换不回令牌（见 index.mjs 的
+    // refreshUsable），交出去只会让 2.x 拿它去撞 401。留空则按 access-only 走。
+    refresh: _internal.refreshUsable(refresh, access) ? refresh : "",
     expires: int(saved.expires),
     metadata: { v1: saved },
   }
