@@ -2,6 +2,25 @@
 
 fork of `magpie-community/plugins` `packages/raccoon`（@magpie-community/opencode-raccoon-auth）。
 
+## 0.4.25 — 2026-12-28
+
+**自动续期：不再需要每 30 天手动重登。** 逆向官网 `/authorize` 页面（chunk 3963）找到完整换码协议并实测通过：
+
+1. `POST /api/web/auth/v1/authorization_code`，`Authorization: Bearer <仍有效的 access>`，`{"captcha_param":"<阿里云滑块令牌>"}` → `{"code":0,"data":{"captcha_result":true,"authorization_code":"ac_…","expires_in":300}}`
+2. `POST /api/web/auth/v1/login_with_authorization_code`，`{"authorization_code":"ac_…"}` → 新的 30 天 `access_token`
+
+浏览器授权页点「授权」走的就是这两步。插件现在在**到期前 7 天**（`RACCOON_RENEW_LEAD_DAYS` 可调）自动过一次阿里云滑块（复用 `scripts/claim-captcha.mjs` 的求解器，`solveCaptchaParam` 新增导出），换一枚新的 30 天令牌：
+
+- `auth.refresh`（宿主主动续期）走阻塞换码，`RACCOON_RENEW_TIMEOUT_MS`（默认 180s）封顶；
+- loader 请求路径只在后台「踢一脚」(`kickCodeRenew`)，绝不把对话卡在 10~40s 的滑片上，成功即 `auth.set` 推新令牌给宿主；
+- 同账号 6 小时节流一次，失败保留旧令牌、绝不踢下线；真的过期才提示重新登录；
+- 新增 Chrome 并发闸：一次只放 1 个受控 Chrome（`RACCOON_CHROME_MAX` 可调，硬上限 2），续期与每日领取同时触发时不会同时开窗口；
+- **默认 `--headless=new`（零窗口）**：2026-12-28 复测新无头 + 真实 origin + CDP 真实输入一次过滑块（21s），桌面不再弹窗；`RACCOON_CHROME_HEADLESS=0` 才回退有头离屏；
+- 跨进程文件锁 + 孤儿回收：同一时刻全机只允许一个受控 Chrome，上次进程被强杀留下的整棵 Chrome 会在下次启动时按 state 文件杀掉并清临时 profile（此前多进程叠加会在任务栏堆出一排窗口）；
+- 可注入外部求解器：`globalThis.__magpieRaccoonCaptchaSolver`。
+
+实测链路（2026-12-28 05:09）：滑块 `paramLen=280` → 换码 `expires_in=300` → 新令牌 30 天（exp 2027-01-26），全部无头完成。
+
 ## 0.4.24 — 2026-12-28
 
 **文档更正（无行为变更）：`authorization verify failed` 的真因是上游根本不发 refresh_token。**

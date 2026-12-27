@@ -6,7 +6,9 @@
 //   * 挑战形态是「请按住滑块，拖动到最右边」——没有拼图缺口，不需要图像识别
 //   * 无痕通道（startTracelessVerification）必被判 F001，必须走滑块
 //   * 服务端校验 captcha_param：真令牌 → 通过（已领时返回 1000204）；假令牌 → 1000201
-//   * headless 会被风控拒；真实 Chromium 有头、真实 origin、CDP 真实输入才过
+//   * 2026-12-28 复测：`--headless=new`（真 Chromium 新无头）配真实 origin + CDP 真实输入
+//     也能过滑块（21s，一次通过），所以默认零窗口；RACCOON_CHROME_HEADLESS=0 才走有头离屏。
+//     旧的 "--headless 会被判 F001" 结论针对的是老 headless（无 new）与无痕通道。
 //
 // 实现要点（踩过的坑，别再踩）：
 //   1) 后台标签页的 Input.dispatchMouseEvent 会被节流到 ~4s/笔（43 笔拖 174 秒且拖不动），
@@ -22,7 +24,7 @@
 //   RC_ACCESS_TOKEN=... node scripts/claim-captcha.mjs       # 免读 plugin-auth.json
 
 import { spawn, spawnSync } from "node:child_process"
-import { existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs"
+import { closeSync, existsSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { basename, join } from "node:path"
 import { createServer } from "node:net"
@@ -245,6 +247,8 @@ function sweepStaleProfiles(maxAgeMs = 1_800_000) {
 // 退出路径只能用同步操作：exit 钩子里 await 不会被执行。
 // 只 kill 顶层 pid 不够（Chrome 会另起真身进程），所以按 profile 路径匹配命令行再杀。
 function killSync(proc, profile) {
+  releaseChromeFileLock()
+  clearChromeState()
   if (process.platform === "win32" && profile) {
     const token = basename(profile)
     // F14 复核：chromePath() 同时支持 Edge，按 profile 兜底不能只筛 chrome.exe
@@ -272,16 +276,232 @@ function guardProfileCleanup(profile, proc) {
   }
 }
 
+// 全局并发闸：一次只放 1 个受控 Chrome（RACCOON_CHROME_MAX 可调到 2，硬上限 2）。
+// 续期与领取同时起窗口时，屏幕上会蹦出好几棵离屏 Chrome 进程树。
+const chromeSlots = (globalThis.__rcChromeSlots ??= { running: 0, queue: [] })
+function chromeSlotLimit() {
+  const n = Number(process.env.RACCOON_CHROME_MAX)
+  if (!Number.isFinite(n) || n < 1) return 1
+  return Math.min(2, Math.floor(n))
+}
+async function acquireChromeSlot() {
+  const limit = chromeSlotLimit()
+  if (chromeSlots.running < limit) {
+    chromeSlots.running++
+    return
+  }
+  await new Promise((resolve) => chromeSlots.queue.push(resolve))
+  chromeSlots.running++
+}
+function releaseChromeSlot() {
+  chromeSlots.running = Math.max(0, chromeSlots.running - 1)
+  const next = chromeSlots.queue.shift()
+  if (next) next()
+}
+
+// ---- 跨进程单窗口纪律 -------------------------------------------------------
+// 每条插件进程各自起一次 Chrome 是可以叠加的（续期 + 每日领取 + 手动预检），
+// 屏幕上就会堆成一排离屏窗口、还各自跑 WebGL 滑块。这里加三层约束：
+//   1) 进程内信号量（chromeSlots，默认 1）
+//   2) 跨进程文件锁（同一时刻全机只允许一个受控 Chrome）
+//   3) 孤儿回收（上次进程被强杀留下的 Chrome，下次启动先杀掉）
+const chromeLockPath = () => join(tmpdir(), "raccoon-chrome.lock")
+const chromeStatePath = () => join(tmpdir(), "raccoon-chrome.state.json")
+
+function pidAlive(pid) {
+  if (!pid) return false
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (e) {
+    return e?.code === "EPERM"
+  }
+}
+
+async function acquireChromeFileLock(timeoutMs = 120_000) {
+  const p = chromeLockPath()
+  const deadline = Date.now() + timeoutMs
+  for (;;) {
+    try {
+      const fd = openSync(p, "wx")
+      try {
+        writeSync(fd, JSON.stringify({ pid: process.pid, ts: Date.now() }))
+      } finally {
+        closeSync(fd)
+      }
+      return
+    } catch {
+      let info = null
+      try {
+        info = JSON.parse(readFileSync(p, "utf8"))
+      } catch {}
+      const stale = !info?.pid || !pidAlive(info.pid) || Date.now() - (info.ts || 0) > 10 * 60_000
+      if (stale || Date.now() > deadline) {
+        try {
+          rmSync(p, { force: true })
+        } catch {}
+        continue
+      }
+      await sleep(400)
+    }
+  }
+}
+
+function releaseChromeFileLock() {
+  try {
+    rmSync(chromeLockPath(), { force: true })
+  } catch {}
+}
+
+function writeChromeState(state) {
+  try {
+    writeFileSync(chromeStatePath(), JSON.stringify(state))
+  } catch {}
+}
+
+function clearChromeState() {
+  try {
+    rmSync(chromeStatePath(), { force: true })
+  } catch {}
+}
+
+function killPidTree(pid) {
+  if (!pid || !pidAlive(pid)) return
+  try {
+    if (process.platform === "win32") {
+      spawnSync("taskkill", ["/PID", String(pid), "/T", "/F"], { stdio: "ignore" })
+    } else {
+      try {
+        process.kill(-pid, "SIGKILL")
+      } catch {}
+      try {
+        process.kill(pid, "SIGKILL")
+      } catch {}
+    }
+  } catch {}
+}
+
+// 上次进程被强杀（工具调用中断、Ctrl-C 硬退）会留下整棵 Chrome。
+// 每次启动前先按 state 文件回收——**只在 owner 进程已经死了才回收**，
+// 否则并发的兄弟进程会把对方正在过滑块的 Chrome 杀掉（表现为莫名 null）。
+function reapOrphanChrome() {
+  let st = null
+  try {
+    st = JSON.parse(readFileSync(chromeStatePath(), "utf8"))
+  } catch {}
+  if (!st) return 0
+  const ownerAlive = st.ownerPid && st.ownerPid !== process.pid && pidAlive(st.ownerPid)
+  const stale = Date.now() - (st.ts || 0) > 10 * 60_000
+  if (ownerAlive && !stale) return 0
+  if (st.chromePid && pidAlive(st.chromePid)) killPidTree(st.chromePid)
+  if (st.profile) {
+    try {
+      rmSync(st.profile, { recursive: true, force: true })
+    } catch {}
+  }
+  clearChromeState()
+  return st.chromePid ? 1 : 0
+}
+
+// 全机残留清扫：只认我们自己 profile 目录的 Chrome，绝不碰用户浏览器
+function sweepOrphanChromedirs() {
+  if (process.platform !== "win32") return 0
+  let out = 0
+  try {
+    const r = spawnSync(
+      "powershell",
+      [
+        "-NoProfile",
+        "-Command",
+        "Get-CimInstance Win32_Process -Filter \"Name='chrome.exe'\" | Where-Object { $_.CommandLine -match 'rc-claim-profile-|rc-renew-profile-' } | ForEach-Object { $_.ProcessId }",
+      ],
+      { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], windowsHide: true },
+    )
+    for (const line of String(r.stdout || "").split(/\s+/)) {
+      const pid = Number(line)
+      if (Number.isFinite(pid) && pid > 0) {
+        killPidTree(pid)
+        out++
+      }
+    }
+  } catch {}
+  return out
+}
+
+// ---- 滑块尝试预算（跨进程持久化）--------------------------------------------
+// 宿主插件被反复重载时，进程内的 6h 冷却表会清零，于是"每次重载都开一个 Chrome"。
+// 这里把上次尝试时间落盘：失败 1 次等 20 分钟，失败 2 次以上等 60 分钟，
+// 成功则只在 10 分钟内不重复。RACCOON_RENEW_FORCE=1 可绕过（人工复现用）。
+const budgetPath = () => join(tmpdir(), "raccoon-captcha-budget.json")
+
+function readBudget() {
+  try {
+    return JSON.parse(readFileSync(budgetPath(), "utf8")) || {}
+  } catch {
+    return {}
+  }
+}
+
+function writeBudget(o) {
+  try {
+    writeFileSync(budgetPath(), JSON.stringify(o))
+  } catch {}
+}
+
+function captchaBudgetGate() {
+  if (String(process.env.RACCOON_RENEW_FORCE || "").trim() === "1") return { ok: true }
+  const b = readBudget()
+  const last = Number(b.lastAttempt) || 0
+  const fails = Number(b.fails) || 0
+  const waitMs = fails >= 2 ? 60 * 60_000 : fails >= 1 ? 20 * 60_000 : 10 * 60_000
+  const left = last + waitMs - Date.now()
+  if (left > 0) {
+    return { ok: false, waitS: Math.ceil(left / 1000), fails }
+  }
+  return { ok: true, fails }
+}
+
+function markAttempt() {
+  const b = readBudget()
+  writeBudget({ ...b, lastAttempt: Date.now(), ts: Date.now() })
+}
+
+function markResult(ok) {
+  const b = readBudget()
+  writeBudget({ ...b, fails: ok ? 0 : (Number(b.fails) || 0) + 1, lastResult: Date.now(), ts: Date.now() })
+}
+
 async function launchChrome() {
   const bin = chromePath()
   if (!bin) throw new Error("本机找不到 Chrome/Edge")
+  await acquireChromeSlot()
+  let released = false
+  const release = () => {
+    if (released) return
+    released = true
+    releaseChromeSlot()
+    releaseChromeFileLock()
+    clearChromeState()
+  }
   sweepStaleProfiles()
+  const budget = captchaBudgetGate()
+  if (!budget.ok) {
+    // 冷却期直接拒绝启动浏览器：宁可这一次拿不到令牌，也不在用户桌面上开窗口。
+    throw new Error(`滑块求解冷却中（${budget.waitS}s 后再试，连续失败 ${budget.fails} 次）`)
+  }
+  await acquireChromeFileLock()
+  reapOrphanChrome()
+  sweepOrphanChromedirs()
+  markAttempt()
   const port = await freePort()
   const profile = mkdtempSync(join(tmpdir(), "rc-claim-profile-"))
-  // 有头（headless 会被判 F001），窗口挪到屏幕外，避免打断用户
+  // 默认 headless=new（2026-12-28 实测：滑块一次性通过，paramLen=280 → 换码成功），
+  // 桌面零窗口；确实需要肉眼观察时才 RACCOON_CHROME_HEADLESS=0 走有头离屏。
+  const headless = String(process.env.RACCOON_CHROME_HEADLESS || "1").trim() !== "0"
   const proc = spawn(bin, [
     `--remote-debugging-port=${port}`,
     `--user-data-dir=${profile}`,
+    ...(headless ? ["--headless=new"] : []),
     "--no-first-run", "--no-default-browser-check", "--disable-popup-blocking",
     "--disable-backgrounding-occluded-windows", "--disable-renderer-backgrounding",
     "--disable-background-timer-throttling", "--disable-features=CalculateNativeWinOcclusion",
@@ -295,14 +515,17 @@ async function launchChrome() {
     "--window-position=-2400,0", "--window-size=520,900",
     "about:blank",
   ], { stdio: "ignore", detached: process.platform !== "win32" })
+  writeChromeState({ ownerPid: process.pid, chromePid: proc.pid, port, profile, ts: Date.now() })
   guardProfileCleanup(profile, proc)
   for (let i = 0; i < 100; i++) {
     await sleep(150)
     try {
       const r = await fetch(`http://127.0.0.1:${port}/json/version`)
-      if (r.ok) return { port, proc, profile, wsUrl: (await readJsonBounded(r, 64 * 1024)).webSocketDebuggerUrl }
+      if (r.ok) return { port, proc, profile, release, wsUrl: (await readJsonBounded(r, 64 * 1024)).webSocketDebuggerUrl }
     } catch {}
   }
+  try { await killChromeTree(proc) } catch {}
+  release()
   throw new Error("浏览器调试端口没起来")
 }
 
@@ -638,6 +861,7 @@ async function main() {
 
     log("过滑块…")
     const solved = await solveSlider(cdp, {})
+    markResult(!!solved.param)
     result.slider = { ok: !!solved.param, certifyId: solved.certifyId, verifyCode: solved.verifyCode || null, paramLen: solved.param?.length || 0 }
     if (!solved.param) { result.ok = false; result.reason = `滑块未通过（${solved.verifyCode}）`; return result }
 
@@ -650,6 +874,48 @@ async function main() {
     if (browser) {
       await killChromeTree(browser.proc)
       await removeProfile(browser.profile)
+      browser.release?.()
+    }
+  }
+}
+
+// 给 index.mjs 的「授权码自动续期」复用：起一次有头离屏 Chrome，过一次同一个
+// 阿里云滑块，只返回 captcha_param 字符串，不碰每日领取接口。
+async function solveCaptchaParam({ origin = ORIGIN, page = "/work/home", timeoutMs = 150_000 } = {}) {
+  assertRuntime()
+  let browser = null
+  const run = async () => {
+    browser = await launchChrome()
+    const httpBase = `http://127.0.0.1:${browser.port}`
+    const cdp = await Cdp.open(httpBase)
+    try {
+      await cdp.send("Page.enable")
+      await cdp.send("Runtime.enable")
+      await cdp.send("Page.navigate", { url: `${origin}${page}` })
+      for (let i = 0; i < 80; i++) {
+        await sleep(250)
+        const st = await cdp.eval(`document.readyState`).catch(() => null)
+        if (st === "complete") break
+      }
+      await sleep(1200)
+      await cdp.send("Page.bringToFront")
+      const solved = await solveSlider(cdp, {})
+      markResult(!!solved.param)
+      return solved.param || ""
+    } finally {
+      cdp.close()
+    }
+  }
+  try {
+    return await Promise.race([
+      run(),
+      new Promise((_, rej) => setTimeout(() => rej(new Error("滑块续期超时")), timeoutMs)),
+    ])
+  } finally {
+    if (browser) {
+      await killChromeTree(browser.proc)
+      await removeProfile(browser.profile)
+      browser.release?.()
     }
   }
 }
@@ -683,4 +949,4 @@ if (isMain) {
       process.exit(1)
     })
 }
-export { solveSlider, claim, trajectory, sweepStaleProfiles, normalizeToken, accessToken, precheck, assertRuntime, precheckVerdict, claimVerdict, Cdp, chromePath, browserUa }
+export { solveSlider, solveCaptchaParam, claim, trajectory, sweepStaleProfiles, normalizeToken, accessToken, precheck, assertRuntime, precheckVerdict, claimVerdict, Cdp, chromePath, browserUa, acquireChromeSlot, releaseChromeSlot, chromeSlotLimit }

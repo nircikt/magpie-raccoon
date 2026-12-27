@@ -127,7 +127,13 @@ test("AC5：desktop / 无 refresh 的 refresh 钩子直接 undefined，不发请
   globalThis.fetch = async () => { calls += 1; return jsonRes({}) }
   try {
     assert.equal(await plugin.auth.refresh({ ...AUTH(), source: "desktop" }), undefined)
-    assert.equal(await plugin.auth.refresh({ ...AUTH(), refresh: "" }), undefined)
+    // 0.4.25 起 refresh 为空/坏槽位会在「到期前 7 天窗口」内走授权码轮换（见 R32-*），
+    // 所以这里用 8 天寿命的令牌表达「还不到续期窗口 → 什么都不做」。
+    const far = Math.floor(Date.now() / 1000) + 8 * 86400
+    assert.equal(
+      await plugin.auth.refresh({ ...AUTH(), access: mkJwt(far), expires: Date.now() + 8 * 86400_000, refresh: "" }),
+      undefined,
+    )
     assert.equal(await plugin.auth.refresh({ type: "api", key: "k" }), undefined)
     assert.equal(calls, 0)
   } finally {

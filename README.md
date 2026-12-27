@@ -146,6 +146,11 @@ GitHub/npm spec 改名或换 spec 后必须 `plugin rm` + `plugin add`（否则�
 | `RACCOON_CLAIM_PREFIX` | `hk1r5l` | 阿里云验证码前缀 |
 | `RACCOON_CLAIM_SDK_URL` | `o.alicdn.com/...AliyunCaptcha.js` | 验证码 SDK 地址 |
 | `RACCOON_CLAIM_UA` | 内置 Chrome/158 UA | 领取脚本 API 调用的 UA（浏览器起来后用真实 UA） |
+| `RACCOON_CHROME_HEADLESS` | `1` | `1` 用 `--headless=new` 过滑块（桌面零窗口）；`0` 回退有头离屏窗口，仅供肉眼调试 |
+| `RACCOON_CHROME_MAX` | `1` | 同一时刻允许的受控 Chrome 数，硬上限 2；另有跨进程文件锁保证全机串行 |
+| `RACCOON_RENEW_LEAD_DAYS` | `7` | 提前续期窗口：令牌剩余寿命进入该天数才用「滑块 + 授权码」自动续 30 天 |
+| `RACCOON_RENEW_TIMEOUT_MS` | `180000` | 宿主 `refresh` 阻塞等待滑块的上限，超时交回 `undefined` 并保留旧令牌 |
+| `RACCOON_RENEW_FORCE` | 空 | `1` 时跳过滑块尝试预算冷却（失败 1 次等 20 min、≥2 次等 60 min），仅供人工复现 |
 
 **调试与落盘**
 

@@ -522,6 +522,130 @@ function refreshUsable(refresh, access) {
   return true
 }
 
+// ---- 授权码轮换续期：不靠 refresh_token，也能在插件侧自动续 30 天 -------------------
+//
+// 2026-12-28 逆向官网 /authorize 页面（chunk 3963）与实测链路，得到完整的换码协议：
+//   1) POST /api/web/auth/v1/authorization_code
+//      Authorization: Bearer <当前仍有效的 access_token>
+//      {"captcha_param":"<阿里云滑块令牌>"}
+//      → {"code":0,"data":{"captcha_result":true,"authorization_code":"ac_…","expires_in":300}}
+//   2) POST /api/web/auth/v1/login_with_authorization_code
+//      {"authorization_code":"ac_…"} → 新的 30 天 access_token
+// 浏览器授权页点「授权」走的正是这两步（此前只看到第 2 步，以为必须人工登录）。
+// 滑块复用本包 scripts/claim-captcha.mjs 已有的阿里云验证器，全程无头、不需要
+// 浏览器登录 cookie、不需要短信验证码。每 30 天续一次，用户不再需要手动重登。
+const CODE_RENEW_LEAD_MS = 7 * 24 * 3600_000
+const CODE_RENEW_MIN_GAP_MS = 6 * 3600_000
+const codeRenewAt = ((globalThis.__magpieRaccoonRenew ??= { renewing: new Map(), renewed: new Map() }).codeRenewAt ??= new Map())
+
+function codeRenewLeadMs() {
+  const d = Number(process.env.RACCOON_RENEW_LEAD_DAYS)
+  return Number.isFinite(d) && d > 0 ? d * 24 * 3600_000 : CODE_RENEW_LEAD_MS
+}
+
+function shouldCodeRenew(a) {
+  const exp = Number(a?.expires) || jwtExpiryMs(a?.access)
+  const now = Date.now()
+  // 换码要求当前 Bearer 仍有效：只在「还没过期、但进入提前续期窗口」时轮换。
+  return !!(a?.access && exp > now && exp - now <= codeRenewLeadMs())
+}
+
+async function postAuthJson(path, body, token) {
+  const res = await hostFetch(`${authBase()}${path}`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "application/json",
+      "Accept-Language": "zh-Hans",
+      ...(token ? { Authorization: "Bearer " + stripBearer(token) } : {}),
+    },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(30_000),
+  })
+  const { text } = await readTextLimited(res, SMALL_JSON_MAX)
+  let payload = {}
+  try {
+    payload = JSON.parse(text) ?? {}
+  } catch {}
+  if (!res.ok) throw new Error(`商汤小浣熊授权码续期失败: ${vendorErrorText(payload, `HTTP ${res.status}`)}`)
+  const c = String(payload?.code ?? "0").trim()
+  if (c && /^-?\d+$/.test(c) && !ENVELOPE_SUCCESS_CODES.has(c)) {
+    throw new Error(`商汤小浣熊授权码续期失败: ${vendorErrorText(payload, `code=${c}`)}`)
+  }
+  return payload?.data ?? payload ?? {}
+}
+
+async function defaultSolveCaptcha() {
+  // 允许宿主/测试注入外部滑块求解器（默认用本包 scripts/claim-captcha.mjs）
+  const custom = globalThis.__magpieRaccoonCaptchaSolver
+  if (typeof custom === "function") return String((await custom()) ?? "")
+  try {
+    const mod = await import("./scripts/claim-captcha.mjs")
+    return String((await mod.solveCaptchaParam?.()) ?? "")
+  } catch (e) {
+    dbg("code_renew_solver_error", { message: String(e?.message ?? e).slice(0, 120) })
+    return ""
+  }
+}
+
+async function renewByAuthorizationCode(a, { solve } = {}) {
+  if (!shouldCodeRenew(a)) return null
+  const key = "code:" + accountKeyOf(a)
+  const last = codeRenewAt.get(key)
+  if (last && Date.now() - last < CODE_RENEW_MIN_GAP_MS) return null
+  mapSetCapped(codeRenewAt, key, Date.now(), 256)
+  let r = renewing.get(key)
+  if (!r) {
+    r = (async () => {
+      const param = await (solve ?? defaultSolveCaptcha)()
+      if (!param) {
+        dbg("code_renew_captcha_failed", { nearEnd: true })
+        return null
+      }
+      const mint = await postAuthJson("/authorization_code", { captcha_param: param }, a.access)
+      if (mint?.captcha_result !== true || !mint?.authorization_code) {
+        dbg("code_renew_mint_failed", { nearEnd: true })
+        return null
+      }
+      const tokens = await exchangeAuthCode(mint.authorization_code)
+      const claims = decodeJwtClaims(tokens.access)
+      const expires = jwtExpiryMs(tokens.access)
+      if (!expires || expires <= Date.now()) return null
+      const uid = extractUserId(claims)
+      const name = extractDisplayName(claims)
+      dbg("code_renew_ok", { aheadS: Math.round((expires - Date.now()) / 1000) })
+      return {
+        access: tokens.access,
+        refresh: refreshUsable(tokens.refresh, tokens.access) ? tokens.refresh : "",
+        expires,
+        ...(uid ? { uid } : {}),
+        ...(name ? { name } : {}),
+      }
+    })().catch((e) => {
+      // 续期失败（验证码被拒/限流/网络）绝不踢下线：保留旧令牌，6h 后再试。
+      dbg("code_renew_error", { message: String(e?.message ?? e).slice(0, 120) })
+      return null
+    }).finally(() => renewing.delete(key))
+    renewing.set(key, r)
+  }
+  return await r
+}
+
+// loader / 请求路径只在后台「踢一脚」，绝不把对话卡在滑块的 10~40s 上。
+// 成功就 auth.set 推新令牌给宿主；失败保留旧令牌，6h 后自然再试。
+function kickCodeRenew(client, a) {
+  const key = "code:" + accountKeyOf(a)
+  if (renewing.has(key)) return
+  void renewByAuthorizationCode(a)
+    .then(async (next) => {
+      if (!next) return
+      try {
+        await client?.auth?.set?.({ path: { id: PROVIDER_ID }, body: { ...a, ...next } })
+      } catch {}
+    })
+    .catch(() => {})
+}
+
 function hexIdToDecimal(val) {
   const raw = String(val ?? "").trim().replace(/^0x/i, "")
   if (!raw || !/^[0-9a-fA-F]+$/.test(raw)) return ""
@@ -853,6 +977,10 @@ async function currentAuth(client, auth, force = false) {
   // 只当「没有 refresh_token」处理，别拿它每轮去撞上游换回一个 401。
   const canRenew = refreshUsable(a.refresh, a.access)
   if (a.refresh && !canRenew) dbg("refresh_slot_unusable", { shape: "same-as-access" })
+  // 上游不发真 refresh_token 的账号：进入提前续期窗口后，用「滑块 + 授权码」轮换
+  // 一枚新的 30 天令牌。这里**不阻塞请求**（过一次滑块要 10~40s）：后台起飞行
+  // 任务，本次照用仍有效的旧令牌；宿主会收到 auth.set 推来的新令牌。
+  if (!canRenew && shouldCodeRenew(a)) kickCodeRenew(client, a)
   for (let i = 0; i < 8 && canRenew; i++) {
     const d = renewed.get(a.refresh)
     if (!d || Date.now() - d.at >= KEEP_RENEWED_MS) break
@@ -2931,9 +3059,32 @@ export const RaccoonAuthPlugin = async ({ client, magpie } = {}, options = {}) =
       ],
       async refresh(auth) {
         if (auth?.type !== "oauth" || !auth.access || auth.source === "desktop") return undefined
-        // 槽里的 refresh 与 access 同一枚时换不回令牌（见 refreshUsable）：直接交回
-        // undefined，让宿主按「续期不了」处理，而不是每轮抛一次 401 文案。
-        if (!refreshUsable(auth.refresh, auth.access)) return undefined
+        // 槽里的 refresh 与 access 同一枚时换不回令牌（见 refreshUsable）：上游不给
+        // 真 refresh，但可以在到期前用「滑块 + 授权码」自动续 30 天（见
+        // renewByAuthorizationCode）。没有进入续期窗口或续期失败才交回 undefined。
+        if (!refreshUsable(auth.refresh, auth.access)) {
+          if (!shouldCodeRenew(auth)) return undefined
+          // 宿主主动续期：允许阻塞等滑块，但有上限，别把维护任务挂死。
+          const limitMs = Number(process.env.RACCOON_RENEW_TIMEOUT_MS) || 180_000
+          const next = await Promise.race([
+            renewByAuthorizationCode(auth).catch(() => null),
+            new Promise((r) => {
+              // unref：宿主维护任务不该因为这条超时计时器吊住事件循环（测试里尤其明显）
+              const t = setTimeout(() => r(null), limitMs)
+              t.unref?.()
+            }),
+          ])
+          if (!next) return undefined
+          const phone = await accountPhoneOf(next.access).catch(() => "")
+          return {
+            access: next.access,
+            refresh: next.refresh,
+            expires: next.expires,
+            ...(next.uid ? { uid: next.uid } : {}),
+            ...(next.name ? { name: next.name } : {}),
+            ...(phone ? { phone, cardName: phone } : {}),
+          }
+        }
         // 续期失败 ≠ 账号坏（skill A5/A6）：只有终局 expired 才抛给宿主；
         // 429/5xx/网络抖动保留旧 token 返 undefined，宿主下次 lead 再试。
         // 原来裸抛瞬态错误，宿主可能据此停续期甚至误判账号状态。
@@ -3400,6 +3551,9 @@ export const _internal = {
   desktopAuthCandidates,
   sameAccount,
   refreshUsable,
+  codeRenewLeadMs,
+  shouldCodeRenew,
+  renewByAuthorizationCode,
   stripBearer,
   maskPhone,
   decodeJwtClaims,
