@@ -42,7 +42,25 @@ import {
   holdReasonOf,
   readTextLimited,
   withFileLock,
+  paceFeedback,
+  paceBaseOf,
 } from "./resilience.mjs"
+import {
+  withAccountSlot,
+  chatConcurrencyLimit,
+  slotStateOf,
+  noteOutbound,
+  noteOutcome,
+  budgetCheck,
+  usageSummary,
+  dailyBudget,
+  pickRotationSeat,
+  markSeatRotated,
+  seatRotationOn,
+  readSeats,
+  usageFile,
+  seatsFile,
+} from "./governance.mjs"
 import { dedupeMessages, slimChatBody } from "./src/body-slim.mjs"
 import { FALLBACK_MODELS } from "./src/fallback-models.mjs"
 
@@ -2075,11 +2093,24 @@ async function queryUsage(token, account = "") {
 // S1：全插件唯一的账号键。loader / usage / checkin / 自动领取 / 冷却桶必须用同一把键，
 // 否则 billing/restricted hold 在「usage 写、loader 读」两条路之间对不上。
 // 字段顺序定死 accountId 优先；都没有时退回 token 哈希（绝不落到共享常量桶）。
+// 令牌 → 账号键的记忆表：同一枚令牌反复问时不重复解 JWT。
+const accountKeyByToken = (globalThis.__magpieRaccoonAccountKeys ??= new Map())
+
 function accountKeyOf(a) {
   const id = String(a?.accountId || a?.uid || a?.phone || a?.name || "")
   if (id) return id
   const tok = String(a?.access || "")
-  return tok ? "tok:" + createHash("sha256").update(tok).digest("hex").slice(0, 16) : "raccoon"
+  if (!tok) return "raccoon"
+  const memo = accountKeyByToken.get(tok)
+  if (memo) return memo
+  // 0.4.26：座位只存了令牌（没有 accountId/uid/phone）时，先从令牌自带
+  // 的 uid 认账号，再退到令牌哈希。旧实现只按哈希算键——30 天轮换令牌后
+  // 账号键跟着变，pacing 基线、熔断桶、余额暂停全部归零重新撞限。
+  const uid = extractUserId(decodeJwtClaims(tok))
+  const key = uid ? `Raccoon-${uid}` : "tok:" + createHash("sha256").update(tok).digest("hex").slice(0, 16)
+  accountKeyByToken.set(tok, key)
+  while (accountKeyByToken.size > 512) accountKeyByToken.delete(accountKeyByToken.keys().next().value)
+  return key
 }
 function usageAccount(a) {
   return accountKeyOf(a)
@@ -3189,7 +3220,9 @@ export const RaccoonAuthPlugin = async ({ client, magpie } = {}, options = {}) =
               if (wantsStream) headers.set("Accept", "text/event-stream")
               headers.set("Authorization", "Bearer " + cred.access)
               headers.set("X-RACCOON-Call-Kind", "session_turn")
-              if (attempt > 0) headers.set("X-RACCOON-Retry-Attempt", String(attempt))
+              // 0.4.26：不再发 X-RACCOON-Retry-Attempt —— 逆向到的桌面客户端没有这个头，
+              // 重试次数是自己的内部状态，发出去等于主动标记「这不是官方客户端」。
+              // 重试次数只进本地观测（raccoon-usage.json 的 retries 计数）。
               if (session) {
                 headers.set("X-RACCOON-Session-ID", session)
                 const turn = turnOf(session, parsedBody)
@@ -3217,7 +3250,7 @@ export const RaccoonAuthPlugin = async ({ client, magpie } = {}, options = {}) =
             // ---- 解限流链路（参考 cat-clash/1111 / magpie-marvis 0.9.0）----
             // pacing 节流 → 熔断闸 → 出网 → 401 刷新重试 → 429/5xx 退避重试
             // → 归一 429 Retry-After → 空 body 错误补文案。
-            const accountKey = accountKeyOf(a)
+            let accountKey = accountKeyOf(a)
             const maxRetries = retryMax()
             let res = null
             let attempt = 0
@@ -3233,6 +3266,52 @@ export const RaccoonAuthPlugin = async ({ client, magpie } = {}, options = {}) =
             // F26：刷新成功后重发撞网层错误 → 合成 502 并跳过后续重试，避免再发一次
             let resendFailed = false
             const billingWaitMs = billingCooldownMs()
+            // 0.4.26：一次请求最多换一次座位（换完再被限流就是真限流，不再来回跳）
+            let seatSwitched = false
+
+            // ---- 每日请求预算闸（RACCOON_DAILY_BUDGET，0 = 不限）----
+            // 到量就本地 429 + Retry-After 指向北京时间次日零点，绝不继续盲打。
+            const budgetState = budgetCheck()
+            if (budgetState.blocked) {
+              const secs = Math.max(1, Math.ceil(budgetState.retryAfterMs / 1000))
+              dbg("daily_budget_hit", { used: budgetState.used, budget: budgetState.budget, retryAfterS: secs })
+              noteOutcome("blocked")
+              return busyResponse(
+                429,
+                `商汤小浣熊今天已用 ${budgetState.used} 个请求（RACCOON_DAILY_BUDGET=${budgetState.budget}），` +
+                  `本地暂停到北京时间次日零点（还有 ${fmtRest(secs)}）。调大或设 0 可解除。`,
+                { "Retry-After": String(secs), "X-Magpie-Rate-Limit-Local": "daily-budget" },
+              )
+            }
+
+            // ---- 多凭据轮换：换到另一个仍可用的座位跑完这一次 ----
+            // 只在 200109 限制 / 余额不足 / 短限流时触发；新座位按它自己的账号键
+            // 单独记冷却，旧座位的暂停不动。令牌只在内存里用，不回写宿主。
+            const rotateSeat = (reason) => {
+              if (seatSwitched || !seatRotationOn()) return false
+              let seat = null
+              try {
+                seat = pickRotationSeat(a, { accountKey })
+              } catch {
+                seat = null
+              }
+              if (!seat) return false
+              markSeatRotated(seat.key)
+              const from = acctTag(accountKey)
+              a = {
+                ...a,
+                access: seat.access,
+                expires: seat.expires || a.expires,
+                accountId: seat.accountId || seat.key,
+                phone: seat.phone || "",
+                source: "seat",
+              }
+              accountKey = accountKeyOf(a)
+              seatSwitched = true
+              noteOutcome("rotated")
+              dbg("seat_rotated", { from, reason, to: acctTag(accountKey) })
+              return true
+            }
 
             while (true) {
               const breaker = breakerCheck(accountKey)
@@ -3255,8 +3334,24 @@ export const RaccoonAuthPlugin = async ({ client, magpie } = {}, options = {}) =
 
               await pacingGate(accountKey)
 
+              // 预算按「出网次数」算：重试同样是上游看得到的请求，一起计数。
+              const sent = noteOutbound(accountKey)
+              if (sent.blocked) {
+                const secs = Math.max(1, Math.ceil(sent.retryAfterMs / 1000))
+                noteOutcome("blocked")
+                dbg("daily_budget_hit", { used: sent.used, budget: sent.budget, retryAfterS: secs })
+                res = busyResponse(
+                  429,
+                  `商汤小浣熊今天已用满 ${sent.budget} 个请求（RACCOON_DAILY_BUDGET），本地暂停到北京时间次日零点（还有 ${fmtRest(secs)}）。`,
+                  { "Retry-After": String(secs), "X-Magpie-Rate-Limit-Local": "daily-budget" },
+                )
+                break
+              }
+
               try {
-                res = await sendOnce(a, attempt)
+                // 并发闸：同一账号同时在飞的请求不超过 RACCOON_CHAT_CONCURRENCY，
+                // 超出的排队等槽位（pacing 只管间隔，管不了并行度）。
+                res = await withAccountSlot(accountKey, () => sendOnce(a, attempt))
               } catch (e) {
                 // 用户/宿主取消：原样抛，宿主认得自己的 abort
                 if (init?.signal?.aborted || req?.signal?.aborted) throw e
@@ -3329,7 +3424,12 @@ export const RaccoonAuthPlugin = async ({ client, magpie } = {}, options = {}) =
                 // F8/F25：账号级 3h 暂停写进本地冷却（落盘），即使宿主不认 Retry-After，
                 // 插件自身在冷却期内也不再出网。
                 holdAccount(accountKey, restrictedRestS() * 1000, "restricted")
+                paceFeedback(accountKey, "limited")
+                noteOutcome("restricted", accountKey)
                 dbg("restricted", { account: acctTag(accountKey), retryAfterS: restrictedRestS() })
+                // 0.4.26：这个座位被限制了，但别的座位可能还好——换过去把本次跑完，
+                // 宿主看到的是成功响应，冷却是按座位各记各的。
+                if (rotateSeat("restricted")) continue
                 return restricted
               }
 
@@ -3347,7 +3447,9 @@ export const RaccoonAuthPlugin = async ({ client, magpie } = {}, options = {}) =
                 if (billingExhaustedSaid(peekPayload, peek)) {
                   res.body?.cancel().catch(() => {})
                   holdAccount(accountKey, billingWaitMs, "billing")
+                  noteOutcome("billing", accountKey)
                   dbg("billing_exhausted", { account: acctTag(accountKey), status: res.status })
+                  if (rotateSeat("billing")) continue
                   res = new Response(
                     JSON.stringify({
                       error: {
@@ -3370,12 +3472,22 @@ export const RaccoonAuthPlugin = async ({ client, magpie } = {}, options = {}) =
                 }
               }
 
+              // 429 / 200113 短限流：先把「你太快了」喂回 pacing（该账号基线抬升），
+              // 再试换座位；换不到才走下面的本地退避重试。
+              if (res.status === 429) {
+                const paceBaseMs = paceFeedback(accountKey, "limited")
+                noteOutcome("limited", accountKey)
+                dbg("rate_limited", { account: acctTag(accountKey), paceBaseMs })
+                if (rotateSeat("rate_limited")) continue
+              }
+
               const tr = classifyTransient(res.status)
               if (tr.transient && attempt < maxRetries && !resendFailed) {
                 // 流式请求体不重试：上游可能已经开始生成并计费
                 if (!wantsStream) {
                   attempt += 1
                   if (res.status === 429) retried429 += 1
+                  noteOutcome("retries")
                   const waitMs = retryAfterMsOf(res) || backoffMs(attempt)
                   dbg("http_retry", { account: acctTag(accountKey), status: res.status, attempt, waitMs })
                   // 丢弃的响应 body 要显式取消，否则重试风暴下连接一直挂着
@@ -3395,7 +3507,11 @@ export const RaccoonAuthPlugin = async ({ client, magpie } = {}, options = {}) =
               // 结果记账：成功清零；只有上游忙/限流（429/5xx）才进熔断计数。
               // 审计 BUG-F：400/403/404 是用户参数或模型级错误，连败 5 次会
               // 把正常账号本地熔断，第 6 个完全合法的请求被 429 拒绝。
-              if (res.ok) breakerReset(accountKey)
+              if (res.ok) {
+                breakerReset(accountKey)
+                paceFeedback(accountKey, "ok")
+                noteOutcome("ok", accountKey)
+              }
               else if (!resendFailed && (classifyTransient(res.status).transient || res.status >= 500)) breakerRecord(accountKey)
 
               res = await clarifyError(res, attempt)
@@ -3541,6 +3657,23 @@ export const _internal = {
   rateLimitRestS,
   mapSetCapped,
   withFileLock,
+  withAccountSlot,
+  chatConcurrencyLimit,
+  slotStateOf,
+  noteOutbound,
+  noteOutcome,
+  budgetCheck,
+  usageSummary,
+  dailyBudget,
+  usageFile,
+  readSeats,
+  seatsFile,
+  pickRotationSeat,
+  markSeatRotated,
+  seatRotationOn,
+  paceFeedback,
+  paceBaseOf,
+  accountKeyByToken,
   childEnvForClaim,
   topBalance,
   savedTop,

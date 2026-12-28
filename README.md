@@ -66,7 +66,11 @@ GitHub/npm spec 改名或换 spec 后必须 `plugin rm` + `plugin add`（否则�
 | 防线 | 行为 | 默认 |
 |---|---|---|
 | pacing 节流闸 | 同账号相邻出网强制最小间隔 + 随机抖动 | 800ms + 0–400ms 抖动 |
+| 自适应 pacing | 收到 `200113`/429 后该账号基线翻倍，连续成功后逐级回落 | 起点 1s，封顶 8s，5 次成功回落 ×0.8 |
+| 并发闸 | 同账号同时在飞的请求上限，超出的排队等槽位 | 3 个 |
 | 熔断器 | 连续失败达阈值本地拒绝，指数退避、半开探测，成功清零 | 阈值 5，基数 30s，封顶 8h |
+| 每日预算 | 当日出网达到上限即本地 429，`Retry-After` 指向北京时间次日零点 | 不限（`RACCOON_DAILY_BUDGET=0`） |
+| 多凭据轮换 | 当前座位被限制/余额不足/短限流时换另一个可用座位跑完本次 | 开（`RACCOON_SEAT_ROTATION=0` 关），一次请求最多换一次 |
 | 瞬态重试 | 429 与 500/502/503/504/529 退避重试 | 最多 3 次，2s→4s→8s 封顶 15s |
 | 网层重试 | 连接重置/DNS 等发送前失败重发 | 最多 1 次（独立上限，不挤占 HTTP 重试） |
 | Retry-After 归一 | 429 无该头时补退避时长；200 信封 `200113` 也归一为 429 | 上限 60s；短限流默认休息 60s |
@@ -77,6 +81,10 @@ GitHub/npm spec 改名或换 spec 后必须 `plugin rm` + `plugin add`（否则�
 熔断只对 429/5xx 计数（400/403/404 是模型级或参数错误，不连败熔断合法账号）。
 `maxConcurrency` 保持 `1`，配合本地 pacing 与熔断就是对这个厂商的最快节奏；
 宿主侧 `accountConcurrency` 建议保持 1（值过大会让 pacing 防不住并发在途数，触发分钟级限制）。
+
+出网治理的计数按北京时间日切落在 `raccoon-usage.json`（只存账号 sha256 前 8 位，不含令牌）：
+`npm run stats` 直接打印当天的请求/成功/重试/`200113`/`200109`/余额不足/换座位/本地拦截，
+以及每个账号的明细。想更保守就设 `RACCOON_DAILY_BUDGET`，让插件自己在到量时停手。
 
 ## 插件选项
 
@@ -132,6 +140,23 @@ GitHub/npm spec 改名或换 spec 后必须 `plugin rm` + `plugin add`（否则�
 | `RACCOON_STREAM_IDLE_MS` | `120000` | SSE 空闲看门狗：多久无负载 `data:` 帧即中断（0 关闭） |
 | `RACCOON_STREAM_TOTAL_MS` | `600000` | SSE 总时长上限：到点必断，防心跳挂流（0 关闭） |
 | `RACCOON_SSE_CARRY_MAX` | `1048576` | SSE 单行未终止 carry 上限（1MiB），超限以错误帧中断 |
+
+**出网治理：并发闸 / 自适应 pacing / 预算 / 多凭据轮换（0.4.26）**
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `RACCOON_CHAT_CONCURRENCY` | `3` | 同账号同时在飞的请求上限，超出的排队（0 关闭排队） |
+| `RACCOON_PACE_ADAPT` | 开（`0` 关） | 自适应 pacing：收 `200113`/429 后自动抬高该账号基线间隔 |
+| `RACCOON_PACE_ADAPT_START_MS` | `1000` | 首次被限流时抬到的起点 |
+| `RACCOON_PACE_ADAPT_MAX_MS` | `8000` | 自适应间隔封顶 |
+| `RACCOON_PACE_OK_STREAK` | `5` | 连续成功几次后回落一档（×0.8） |
+| `RACCOON_DAILY_BUDGET` | `0` | 每日出网请求预算（0 = 不限）；到量本地 429 到北京时间次日零点 |
+| `RACCOON_USAGE_FILE` | `<配置目录>/raccoon-usage.json` | 观测计数落盘位置（按北京时间日切，只存账号哈希） |
+| `RACCOON_SEAT_ROTATION` | 开（`0` 关） | 多凭据轮换：当前座位被限制/余额不足/短限流时换另一个座位跑完 |
+| `RACCOON_SEATS_FILE` | `<配置目录>/plugin-auth.json` | 座位表来源（只读，令牌绝不落盘、不回写宿主） |
+
+运行 `npm run stats`（或 `node scripts/raccoon-stats.mjs`）可看今天的出网数、成功/重试、
+`200113` 短限流、`200109` 账号限制、余额不足、换座位、本地预算拦截，以及每个账号哈希的明细。
 
 **积分与签到**
 

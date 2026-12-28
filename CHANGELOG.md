@@ -2,6 +2,41 @@
 
 fork of `magpie-community/plugins` `packages/raccoon`（@magpie-community/opencode-raccoon-auth）。
 
+## 0.4.26 — 2026-12-28
+
+**出网治理层（`governance.mjs`）：并发闸、自适应 pacing、每日预算与观测、多凭据轮换，外加一个自曝头下架。**
+
+上一轮审计的结论是「身份层 A−、行为层 B、网络层 C−」，这一轮把行为层补齐：
+
+1. **每账号并发闸** `RACCOON_CHAT_CONCURRENCY`（默认 3）。pacing 只管「两次出网的最小间隔」，
+   管不住「同时有几个在飞」——宿主并行 10 个请求时旧实现 8 秒打完 10 发。现在按账号排队，
+   释放时把槽位交接给下一个排队者（不会出现两个同时被放行），设 0 关闭。
+2. **自适应 pacing** `RACCOON_PACE_ADAPT`（默认开）。收到 `200113`/429 后把该账号基线间隔翻倍
+   （起点 `RACCOON_PACE_ADAPT_START_MS`=1000，封顶 `RACCOON_PACE_ADAPT_MAX_MS`=8000），
+   连续 `RACCOON_PACE_OK_STREAK`=5 次成功后按 0.8 回落，低于 50ms 直接清零。
+   旧的「撞窗口 → 退 60s → 又用 800ms 再撞」循环到此为止。
+3. **账号键稳定化**：座位只存了令牌（没有 accountId/uid/phone）时，`accountKeyOf` 先按令牌自带
+   的 uid 认账号（`Raccoon-<uid>`，与 host 给的 accountId 同形），再退到令牌哈希。
+   旧实现令牌一换账号键就变，pacing 基线、熔断桶、余额暂停全部清零重新撞限。
+4. **每日请求预算 + 观测** `RACCOON_DAILY_BUDGET`（默认 0 = 不限）：到量本地 429，
+   `Retry-After` 指向北京时间次日零点，`X-Magpie-Rate-Limit-Local: daily-budget`。
+   计数按北京时间日切落盘 `RACCOON_USAGE_FILE`（默认 `<配置目录>/raccoon-usage.json`）：
+   请求/成功/重试/`200113`/`200109`/余额不足/换座位/本地拦截，账号只留 sha256 前 8 位。
+   新增 `npm run stats`（`scripts/raccoon-stats.mjs`）直接看当天明细。
+5. **多凭据轮换** `RACCOON_SEAT_ROTATION`（默认开）：当前座位被 `200109` 限制、积分余额不足或
+   短限流时，从 `plugin-auth.json`（只读，`RACCOON_SEATS_FILE`）挑另一个未过期、不在冷却里的
+   座位把这一次请求跑完；冷却按各自账号键分开记，一次请求最多换一次。
+   令牌只在内存里用，绝不落盘、绝不回写宿主（测试断言统计文件里搜不到令牌）。
+6. **下架 `X-RACCOON-Retry-Attempt`**：逆向到的桌面客户端没有这个头，重试次数是自己的内部状态，
+   发出去等于主动标记「这不是官方客户端」。重试次数改记本地观测（`retries` 计数）。
+
+`magpie.maxConcurrency` 仍是 1（宿主侧只许 1 个在飞）；插件侧并发闸负责的是多进程
+（托盘 + 网关 + GUI 模型测试）与未来放宽宿主并发时的自我保护。
+
+测试：`tests/audit-round33.test.mjs` 12 例覆盖账号键、并发闸（峰值实测、0 关闭）、
+自适应 pacing（翻倍/封顶/回落/清零/关闭/真的作用到 pacingGate）、预算拦截（不发上游）、
+观测摘要、重试头缺席、轮换成功与「备用座位过期不动」；全程离线、临时文件，不碰真凭据。
+
 ## 0.4.25 — 2026-12-28
 
 **自动续期：不再需要每 30 天手动重登。** 逆向官网 `/authorize` 页面（chunk 3963）找到完整换码协议并实测通过：

@@ -76,6 +76,8 @@ export function withFileLock(file, fn, timeoutMs = Number(envStr("RACCOON_LOCK_T
 const shared = (globalThis.__magpieRaccoonResilience ??= {
   paceTails: new Map(),
   paceLastOut: new Map(),
+  paceBase: new Map(),
+  paceOk: new Map(),
   riskBuckets: new Map(),
   holds: new Map(),
   holdTombs: new Map(),
@@ -85,6 +87,10 @@ const shared = (globalThis.__magpieRaccoonResilience ??= {
 })
 const paceTails = shared.paceTails
 const paceLastOut = shared.paceLastOut
+if (!(shared.paceBase instanceof Map)) shared.paceBase = new Map()
+if (!(shared.paceOk instanceof Map)) shared.paceOk = new Map()
+const paceBase = shared.paceBase
+const paceOk = shared.paceOk
 if (!(shared.holds instanceof Map)) shared.holds = new Map()
 if (!(shared.riskBuckets instanceof Map)) shared.riskBuckets = new Map()
 if (!(shared.holdTombs instanceof Map)) shared.holdTombs = shared.tombstones instanceof Map ? shared.tombstones : new Map()
@@ -94,16 +100,69 @@ const capMap = (map, cap) => {
   while (map.size > cap) map.delete(map.keys().next().value)
 }
 
+// ---- 自适应 pacing：把 200113/429 当成「我太快了」的反馈 ----------------------
+//
+// 固定 800ms 只是乐观起点：真撞到分钟窗口时旧实现只退 60s 又把节奏调回 800ms，
+// 于是「撞窗口 → 退避 → 再撞」循环。这里把每个账号的基线间隔做成自适应值：
+// 被限流一次基线翻倍（封顶 RACCOON_PACE_ADAPT_MAX_MS），连续 RACCOON_PACE_OK_STREAK
+// 次成功后按 0.8 衰减，直到回落到 RACCOON_MIN_REQUEST_INTERVAL_MS 以下就干脆忘掉。
+// RACCOON_PACE_ADAPT=0 回到旧的固定间隔行为。
+const paceAdaptOn = () => String(process.env.RACCOON_PACE_ADAPT ?? "1").trim() !== "0"
+const paceScope = (accountKey) => (isGlobalScope("RACCOON_PACING_SCOPE") ? "*" : String(accountKey || "*"))
+const paceAdaptMaxMs = () => Math.max(100, envNum("RACCOON_PACE_ADAPT_MAX_MS", 8_000))
+const paceAdaptStartMs = () => Math.max(50, envNum("RACCOON_PACE_ADAPT_START_MS", 1_000))
+const paceFloorMs = () => Math.max(0, envNum("RACCOON_MIN_REQUEST_INTERVAL_MS", 800))
+const paceOkStreak = () => Math.max(1, Math.trunc(envNum("RACCOON_PACE_OK_STREAK", 5)))
+
+/** 该账号当前的额外间隔（0 = 没有自适应抬升）。 */
+export function paceBaseOf(accountKey) {
+  return paceBase.get(paceScope(accountKey)) ?? 0
+}
+
+/**
+ * 把一次出网结果喂回 pacing。"limited" = 上游说太快（200113/429），
+ * "ok" = 正常返回。返回调整后的基线，便于调用方记日志。
+ */
+export function paceFeedback(accountKey, kind) {
+  if (!paceAdaptOn()) return 0
+  const key = paceScope(accountKey)
+  if (kind === "limited") {
+    const cur = paceBase.get(key) ?? Math.max(paceFloorMs(), paceAdaptStartMs())
+    const next = Math.min(Math.round(cur * 2), paceAdaptMaxMs())
+    paceBase.set(key, next)
+    paceOk.set(key, 0)
+    capMap(paceBase, 4096)
+    return next
+  }
+  if (kind !== "ok") return paceBase.get(key) ?? 0
+  const streak = (paceOk.get(key) ?? 0) + 1
+  if (streak < paceOkStreak()) {
+    paceOk.set(key, streak)
+    return paceBase.get(key) ?? 0
+  }
+  paceOk.set(key, 0)
+  const cur = paceBase.get(key) ?? 0
+  if (!cur) return 0
+  const next = Math.round(cur * 0.8)
+  // 落到 50ms 以下就没意义了（比固定间隔还小），直接忘掉这次抬升。
+  if (next <= Math.max(paceFloorMs(), 50)) paceBase.delete(key)
+  else paceBase.set(key, next)
+  capMap(paceBase, 4096)
+  return paceBase.get(key) ?? 0
+}
+
 export async function pacingGate(accountKey) {
   const minMs = Math.max(0, envNum("RACCOON_MIN_REQUEST_INTERVAL_MS", 800))
   const jitterMs = Math.max(0, envNum("RACCOON_REQUEST_JITTER_MS", 400))
-  if (!minMs && !jitterMs) return
-  const scope = isGlobalScope("RACCOON_PACING_SCOPE") ? "*" : String(accountKey || "*")
+  const scope = paceScope(accountKey)
+  // 自适应基线优先：它代表「这个账号上次被限流时学到的安全间隔」。
+  const effectiveMin = Math.max(minMs, paceBase.get(scope) ?? 0)
+  if (!effectiveMin && !jitterMs) return
   const jitter = jitterMs ? Math.floor(Math.random() * jitterMs) : 0
-  const gap = minMs + jitter
+  const gap = effectiveMin + jitter
   const tail = paceTails.get(scope) ?? Promise.resolve()
   const run = tail.then(async () => {
-    const wait = Math.max(0, (paceLastOut.get(scope) ?? 0) + minMs - Date.now())
+    const wait = Math.max(0, (paceLastOut.get(scope) ?? 0) + effectiveMin - Date.now())
     if (wait > 0) await sleep(wait)
     paceLastOut.set(scope, Date.now())
   })
@@ -294,6 +353,8 @@ export function __resetResilienceState() {
   shared.bucketTombs.clear()
   shared.paceTails.clear()
   shared.paceLastOut.clear()
+  shared.paceBase.clear()
+  shared.paceOk.clear()
   shared.loadedFile = ""
   shared.loadedMtime = 0
 }
