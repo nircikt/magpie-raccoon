@@ -54,12 +54,46 @@ GitHub/npm spec 改名或换 spec 后必须 `plugin rm` + `plugin add`（否则�
   带空闲看门狗（默认 120s，只认携带负载的 `data:` 帧）与总时长上限（默认 600s）；
   上游挂死或单行超上限时以错误帧中断，不永久占住 `maxConcurrency=1` 的槽位。
 - **请求头**：出网只发桌面客户端自己的头（`AsyncOpenAI/Python`、stainless、`x-client-*` 等），
-  入站 `User-Agent` / `X-Forwarded-For` / `X-Magpie-*` 一律不带；流式请求显式发
-  `Accept: text/event-stream`。每轮带 `X-RACCOON-Session-ID` / `X-RACCOON-Turn-ID`
+  入站 `User-Agent` / `X-Forwarded-For` / `X-Magpie-*` 一律不带；流式也保持
+  `Accept: application/json`（由响应侧出 SSE）。每轮带 `X-RACCOON-Session-ID` / `X-RACCOON-Turn-ID`
   （宿主给了会话用宿主的，否则由账号 + 首条用户消息派生，同一会话每轮复用）。
 - **账号名**：用量卡片显示账号手机号（`138****8000`，恰好 11 位才 mask），一次 per token
   读 `user_info` 缓存，失败不影响登录与路由。
 - **无截断历史**：网关无会话记忆，历史必须全量携带；插件不做截断式裁剪。
+
+## Python sidecar 传输架构
+
+主对话出网默认不再走 Node `undici`，而是交给常驻 Python 子进程 `python/box_agent_bridge.py`
+（与官方 box-agent 同栈 `openai-python` / `httpx`），把 TLS ClientHello（JA3/JA4）、
+HTTP/1.1 头序与压缩行为对齐到抓包基准；Node 侧只保留治理与宿主侧 SSE 语义。
+
+```
+宿主 → loader.fetch → 预算闸 / 熔断 / pacing / 并发闸 / seatRotation（index.mjs + governance.mjs）
+     → sidecar.mjs（串行队列 + NDJSON 协议 + 超时/崩溃重启 + stderr 脱敏）
+     → python/box_agent_bridge.py（httpx / openai-python 出网）
+     → 原始 headers/chunk/end 事件 → normalizeEnvelope / sseErrorGate / rewriteSseModel → 宿主
+```
+
+协议：`Node → stdin NDJSON` 为
+`{"id","url","method","headers":{...},"body":{...},"timeout_s"}`；
+`Python → stdout NDJSON` 为 `headers{status,headers:[[k,v],...]}` /
+`chunk{data}` / `end` / `error{code,message}`。
+`sidecar.mjs` 懒启动子进程、串行队列保证一条 stdin/stdout 上只有一个在途请求、
+按 id 匹配响应；崩溃或超时会杀掉并重建进程，未收到 `end` 的响应绝不按完整 200 收尾；
+stderr 全程脱敏（Authorization / Bearer / JWT / Cookie 一律打码）。
+
+开关 `RACCOON_TRANSPORT`：
+
+| 值 | 行为 |
+|---|---|
+| `python-sidecar`（默认；离线测试默认 `stub`） | chat 走常驻 Python sidecar；其他非 chat 路径仍走 hostFetch |
+| `undici` | 显式降级回旧 Node undici / 宿主 fetch 路径 |
+| `stub` | 不启动子进程，使用 `globalThis.__MAGPIE_BRIDGE_STUB__` 钩子（未注入时沿用 hostFetch） |
+
+**Fail-closed**：Python 缺失、脚本缺失、启动失败、进程异常退出且未拿到完整响应时，
+默认返回本地 `429 + Retry-After` 并记 `RACCOON_DEBUG` 事件，**绝不静默降级到 undici**
+（避免风控回退到高指纹路径）；仅显式 `RACCOON_TRANSPORT=undici` 才走旧路径。
+计费生成 POST 的重试闸门（`RACCOON_POST_RETRY_MAX=0`）对 sidecar 与 undici 两条路径同时生效。
 
 ## 解限流与容错
 
@@ -128,7 +162,8 @@ GitHub/npm spec 改名或换 spec 后必须 `plugin rm` + `plugin add`（否则�
 | `RACCOON_RISK_COOLDOWN_MS` | `30000` | 熔断退避基数 |
 | `RACCOON_RISK_COOLDOWN_MAX_MS` | `28800000` | 退避封顶（8h） |
 | `RACCOON_RISK_SCOPE` | `account` | 或 `global` |
-| `RACCOON_RETRY_MAX` | `3` | HTTP 瞬态重试次数（0 关闭） |
+| `RACCOON_RETRY_MAX` | `3` | HTTP 瞬态重试次数（0 关闭）。**只作用于连接层失败（响应头都没拿到）** |
+| `RACCOON_POST_RETRY_MAX` | `0` | 非流式**计费生成 POST** 的 5xx/429 重发上限。默认 0：计费请求一经发出就可能已扣费，重发＝双倍计费且形似异常调用；需要时显式放宽 |
 | `RACCOON_RETRY_BASE_MS` | `2000` | 退避基数 |
 | `RACCOON_RETRY_CAP_MS` | `15000` | 退避封顶 |
 | `RACCOON_RETRY_AFTER_CAP_MS` | `60000` | 上游 `Retry-After` 采纳上限 |
@@ -140,6 +175,12 @@ GitHub/npm spec 改名或换 spec 后必须 `plugin rm` + `plugin add`（否则�
 | `RACCOON_STREAM_IDLE_MS` | `120000` | SSE 空闲看门狗：多久无负载 `data:` 帧即中断（0 关闭） |
 | `RACCOON_STREAM_TOTAL_MS` | `600000` | SSE 总时长上限：到点必断，防心跳挂流（0 关闭） |
 | `RACCOON_SSE_CARRY_MAX` | `1048576` | SSE 单行未终止 carry 上限（1MiB），超限以错误帧中断 |
+
+**请求指纹**
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `RACCOON_FINGERPRINT` | `official` | 出网头形状：`official`（与官方 Box-Agent 同形，含 openai-python UA 与 `x-client-*`）/ `relay`（只发 `content-type`，同 Electron 中继）/ `legacy`（0.4.27 原样，仅 A/B 对照）/ `minimal`（不带身份头） |
 
 **出网治理：并发闸 / 自适应 pacing / 预算 / 多凭据轮换（0.4.26）**
 
@@ -187,6 +228,25 @@ GitHub/npm spec 改名或换 spec 后必须 `plugin rm` + `plugin add`（否则�
 | `RACCOON_LOCK_TIMEOUT_MS` | `1500` | 落盘读改写跨进程锁的等待上限 |
 | `RACCOON_CLAIM_PROXY` | （自动） | 插件传给领取子进程与 Chrome 的代理选择（`direct` 或代理 URL），跟随 magpie 代理/选项 `proxy`；一般无需手设 |
 | `RACCOON_PROXY` | 空 | 等同插件选项 `proxy`（`direct` 或代理 URL） |
+
+**Python sidecar 传输**
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `RACCOON_TRANSPORT` | `python-sidecar`（`node --test` 下默认 `stub`） | chat 出网传输：`python-sidecar` / `undici`（显式降级）/ `stub`（测试钩子） |
+| `RACCOON_BRIDGE_PYTHON` | 同栈 CPython 3.12.13（找不到则 `python`） | sidecar 用的 Python 解释器路径（需含 `httpx` / `openai` 依赖） |
+| `RACCOON_BRIDGE_PYTHONPATH` | （自动发现同栈依赖目录） | 注入子进程的 `PYTHONPATH`，隔离 openai 2.8.0 / httpx 0.28.1 依赖栈 |
+
+**桌面指纹 / 注入覆盖**
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `RACCOON_DESKTOP_ROOT` | 自动发现 | 桌面客户端安装根目录覆盖（设备身份/凭据定位） |
+| `RACCOON_DEVICE_ID_FILE` | 自动发现 | 桌面设备身份 JSON 文件路径覆盖 |
+| `RACCOON_CLIENT_DEVICE_ID` | 空 | 显式覆盖出网客户端设备 ID |
+| `RACCOON_CHAT_CLIENT_PACKAGE` | `@raccoon/office-desktop` | 出网 `x-client-name` 值覆盖 |
+| `RACCOON_CLIENT_CHANNEL` | `official` | 出网 `x-client-channel` 值覆盖 |
+| `RACCOON_BRIDGE_SCRIPT` | `<插件目录>/python/box_agent_bridge.py` | sidecar 脚本路径覆盖 |
 
 **其他**：`MAGPIE_CONFIG_DIR` 决定 `top-balance.json` / `cooldowns.json` 与 `plugin-auth.json` 的位置；
 领取脚本令牌可由插件经 stdin 传入（不落环境变量），手工运行时用 `RC_ACCESS_TOKEN`，

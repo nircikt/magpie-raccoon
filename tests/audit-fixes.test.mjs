@@ -177,11 +177,20 @@ test("G：daily_point_claim 解析：claimable / claimed / 关闭", async () => 
 test("H：clientChatHeaders 每组字段齐全且可自定义平台", async () => {
   const { _internal } = await import(url("index.mjs"))
   const h = _internal.clientChatHeaders("darwin", "arm64")
+  // [MITM 2027-01-01] chat 路径与 web API 是两套独立身份命名空间：
+  //   web : raccoon-work / desktop-windows / 1.3.9（裸）
+  //   chat: @raccoon/office-desktop / desktop-windows-x64 / v1.3.9
   assert.equal(h["x-client-platform"], "desktop-macos-arm64")
-  assert.equal(h["X-Stainless-OS"], "MacOS")
+  assert.equal(h["x-stainless-os"], "MacOS")
   assert.equal(h["User-Agent"], "AsyncOpenAI/Python 2.8.0")
   assert.equal(h["x-client-channel"], "official")
+  assert.match(String(h["x-client-version"]), /^v\d+\.\d+\.\d+/)
+  assert.equal(h["X-Stainless-Raw-Response"], "true")
+  assert.equal(h["x-client-device-id"], undefined, "chat 不发 device-id")
+  assert.equal(h["X-Raccoon-Runtime-Id"], undefined, "chat 不发 runtime-id")
   const w = _internal.clientChatHeaders("win32", "x64")
+  assert.equal(w["x-client-name"], "@raccoon/office-desktop")
   assert.equal(w["x-client-platform"], "desktop-windows-x64")
-  assert.equal(w["X-Stainless-OS"], "Windows")
+  assert.equal(w["x-stainless-os"], "Windows")
+  assert.equal(w["x-stainless-arch"], "other:amd64")
 })

@@ -511,6 +511,10 @@ export function backoffMs(attempt) {
 
 export const retryMax = () => Math.max(0, Math.trunc(envNum("RACCOON_RETRY_MAX", 3)))
 export const netRetryMax = () => Math.max(0, Math.trunc(envNum("RACCOON_NET_RETRY_MAX", 1)))
+// [RA-26/D1] 计费生成 POST 的重发上限。默认 0：chat 请求一经发出就可能已计费，
+// 重发既双倍扣费又构成「同一请求体连发」的异常调用特征（200109 的判定面之一）。
+// 与 RACCOON_RETRY_MAX 分开，是因为后者仍可服务于未来的只读 GET 重试。
+export const postRetryMax = () => Math.max(0, Math.trunc(envNum("RACCOON_POST_RETRY_MAX", 0)))
 export const chatTimeoutMs = () => Math.max(0, envNum("RACCOON_CHAT_TIMEOUT_MS", 0))
 export const nonStreamTimeoutMs = () => Math.max(0, envNum("RACCOON_NONSTREAM_TIMEOUT_MS", 600_000))
 

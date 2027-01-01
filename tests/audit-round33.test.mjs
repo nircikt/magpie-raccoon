@@ -229,7 +229,10 @@ test("观测：usageSummary 给出当日计数、预算剩余和重置时间", (
 // ---- 5. 不再发 X-RACCOON-Retry-Attempt ---------------------------------------
 
 test("出网头不含 X-RACCOON-Retry-Attempt（重试只记本地，不外泄）", async () => {
-  tmpEnv({ RACCOON_RETRY_MAX: "2" })
+  // [RA-26/D1] 计费 POST 的重发开关从 RACCOON_RETRY_MAX 独立为
+  // RACCOON_POST_RETRY_MAX，且默认 0（不重发）。本用例的意图是验证「重发时
+  // 出网头不带 retry 头」，因此显式把新开关打开来走重发路径。
+  tmpEnv({ RACCOON_POST_RETRY_MAX: "2" })
   const auth = { type: "oauth", access: fakeJwt("u-hdr"), accountId: "acct-hdr", expires: Date.now() + 3600_000 }
   const h = await chatLoader({
     auth,

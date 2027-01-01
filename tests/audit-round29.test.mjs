@@ -46,7 +46,7 @@ test("AR29-2 canonical BigInt 守卫：dedupeMessages 不崩且保持单射", as
   assert.equal(dedupeMessages(dup).length, 1, "相邻全等（含 BigInt）仍折叠")
 })
 
-test("AR29-3 POST 网层重试收紧：默认只重试 1 次（旧代码跟 retryMax=3 重试 3 次）", async () => {
+test("AR29-3 POST 网层重试收紧：网层默认 0 次重发，显式 RACCOON_POST_RETRY_MAX>0 才恢复 1 次", async () => {
   cleanEnv()
   const R = await import(url("resilience.mjs"))
   assert.equal(R.netRetryMax(), 1) // 旧代码无此导出 → 红
@@ -75,8 +75,17 @@ test("AR29-3 POST 网层重试收紧：默认只重试 1 次（旧代码跟 retr
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ model: "sn-x", messages: [{ role: "user", content: "hi" }], stream: false }),
     }))
-    assert.equal(chatCalls, 2, "网层错误默认 1+1=2 次；旧代码 1+3=4 次（双计费窗口更大）")
+    assert.equal(chatCalls, 1, "D1：计费 POST 网层错误默认一次都不重发，避免 ECONNRESET 后双计费")
+    process.env.RACCOON_POST_RETRY_MAX = "1"
+    chatCalls = 0
+    await assert.rejects(() => loaded.fetch("https://xiaohuanxiong.com/api/web/llm/v2/chat/completions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model: "sn-x", messages: [{ role: "user", content: "hi" }], stream: false }),
+    }))
+    assert.equal(chatCalls, 2, "显式开启后恢复 1+1=2 次")
   } finally {
+    delete process.env.RACCOON_POST_RETRY_MAX
     globalThis.fetch = real
   }
 })

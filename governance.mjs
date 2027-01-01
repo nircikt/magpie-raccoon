@@ -48,7 +48,12 @@ const hashTag = (v) => createHash("sha256").update(String(v ?? "")).digest("hex"
 
 // ---- 1. 每账号并发闸 ---------------------------------------------------------
 
-export const chatConcurrencyLimit = () => Math.max(0, Math.trunc(envNum("RACCOON_CHAT_CONCURRENCY", 3)))
+// [RA-26] 默认并发从 3 降到 1。
+// 依据：官方桌面端是单人使用，同一账号在网关上几乎不会出现多路 chat 同时
+// 在飞；「同账号并发数 > 1」是脚本/多开最廉价也最常见的判定特征，而且并发
+// 恰好是 200109 之外最容易叠加触发风控的维度。峰值体验略降，换来的是账号
+// 存活率。需要吞吐时用 RACCOON_CHAT_CONCURRENCY 显式调大。
+export const chatConcurrencyLimit = () => Math.max(0, Math.trunc(envNum("RACCOON_CHAT_CONCURRENCY", 1)))
 
 export function slotStateOf(accountKey) {
   const s = shared.slots.get(String(accountKey || "raccoon"))
@@ -112,6 +117,9 @@ const emptyUsage = (day) => ({
   limited: 0,
   restricted: 0,
   billing: 0,
+  // 厂商内容安全闸（400 Inappropriate input/output）：既不是账号限制也不是
+  // 积分不足，单独记一笔，便于在用量里把「对话被内容闸拒」和「账号坏了」分开。
+  rejected: 0,
   rotated: 0,
   blocked: 0,
   accounts: {},
@@ -121,7 +129,7 @@ const emptyUsage = (day) => ({
 const normalizeUsage = (raw, day) => {
   const base = emptyUsage(day)
   if (!raw || typeof raw !== "object" || raw.day !== day) return base
-  for (const k of ["requests", "ok", "retries", "limited", "restricted", "billing", "rotated", "blocked"]) {
+  for (const k of ["requests", "ok", "retries", "limited", "restricted", "billing", "rejected", "rotated", "blocked"]) {
     const v = Number(raw[k])
     if (Number.isFinite(v) && v > 0) base[k] = Math.trunc(v)
   }
@@ -204,10 +212,10 @@ export function noteOutbound(accountKey) {
   return { blocked: false, retryAfterMs: 0, used, budget }
 }
 
-/** 结果记账：ok / retry / limited / restricted / billing / blocked / rotated。 */
+/** 结果记账：ok / retry / limited / restricted / billing / rejected / blocked / rotated。 */
 export function noteOutcome(kind, accountKey = "") {
   const field = String(kind || "")
-  if (!["ok", "retries", "limited", "restricted", "billing", "rotated", "blocked"].includes(field)) return readUsage()
+  if (!["ok", "retries", "limited", "restricted", "billing", "rejected", "rotated", "blocked"].includes(field)) return readUsage()
   return mutateUsage((u) => {
     u[field] += 1
     if (field === "limited" || field === "restricted") bumpAccount(u, accountKey, field)
@@ -228,6 +236,7 @@ export function usageSummary(now = Date.now()) {
     limited: u.limited,
     restricted: u.restricted,
     billing: u.billing,
+    rejected: u.rejected,
     rotated: u.rotated,
     blocked: u.blocked,
     budget,
@@ -240,10 +249,12 @@ export function usageSummary(now = Date.now()) {
 
 // ---- 3. 多凭据轮换 -----------------------------------------------------------
 
-// 测试环境默认不轮换（否则会读到本机真实 plugin-auth.json 里的座位、污染真冷却文件），
-// 交叉验证时显式 RACCOON_SEAT_ROTATION=1 才打开。
+// [MITM 2027-01-01 防封] 默认关闭多凭据轮换：200109 / 403 / 470 属账号+设备+IP 级风控，
+// 命中后换号续打会把单点告警升级为多号关联，是封号风险最高的动作。
+// 仅当明确需要交叉验证时显式设 RACCOON_SEAT_ROTATION=1；测试环境同样默认关闭
+// （否则会读到本机真实 plugin-auth.json 里的座位、污染真冷却文件）。
 export const seatRotationOn = () =>
-  envStr("RACCOON_SEAT_ROTATION", testMode() ? "0" : "1") !== "0"
+  envStr("RACCOON_SEAT_ROTATION", "0") !== "0"
 // magpie 的多账号在 plugin-auth.json 里是 raccoon 键加井号六位后缀的形式；
 // 前缀在这里拼出来，免得源码里出现宿主键名被误当配置项扫描。
 const SEAT_PREFIX = "raccoon" + "#"

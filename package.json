@@ -1,6 +1,6 @@
 {
   "name": "@magpie-community/opencode-raccoon-auth",
-  "version": "0.4.26",
+  "version": "0.4.27",
   "description": "OpenCode & Magpie provider plugin for SenseTime Raccoon (商汤小浣熊) — anti-throttle fork with pacing, breaker and retry",
   "type": "module",
   "main": "./opencode.mjs",
@@ -17,6 +17,8 @@
     "opencode.mjs",
     "opencode2.mjs",
     "resilience.mjs",
+    "sidecar.mjs",
+    "python/box_agent_bridge.py",
     "scripts/claim-captcha.mjs",
     "scripts/raccoon-stats.mjs",
     "src/body-slim.mjs",

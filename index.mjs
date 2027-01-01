@@ -10,7 +10,7 @@
 // pacing 节流闸 + 按账号熔断器 + 429/5xx 瞬态退避重试 + Retry-After 归一。
 // 设计参考 cat-clash/1111（magpie-marvis 0.9.0）的实测方案。
 
-import { createHash, randomUUID, randomBytes } from "node:crypto"
+import { createHash, createHmac, randomUUID, randomBytes } from "node:crypto"
 import { createServer } from "node:http"
 import { spawn } from "node:child_process"
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs"
@@ -28,6 +28,7 @@ import {
   backoffMs,
   retryMax,
   netRetryMax,
+  postRetryMax,
   chatTimeoutMs,
   nonStreamTimeoutMs,
   sleep,
@@ -63,6 +64,19 @@ import {
 } from "./governance.mjs"
 import { dedupeMessages, slimChatBody } from "./src/body-slim.mjs"
 import { FALLBACK_MODELS } from "./src/fallback-models.mjs"
+import {
+  sidecarChat,
+  sidecarTransportMode,
+  sidecarFailClosedResponse,
+  redactSensitive,
+  closeSidecar,
+  resetSidecar,
+  sidecarState,
+  encodeNdjson,
+  decodeNdjsonLine,
+  responseFromFrames,
+  SidecarUnavailableError,
+} from "./sidecar.mjs"
 
 const PROVIDER_ID = "raccoon"
 const PROVIDER_NAME = "商汤小浣熊"
@@ -264,7 +278,16 @@ async function hostFetch(input, init = {}) {
   const impl = outbound.impl
   const sel = outbound.proxy
   const call = (p) => {
-    if (impl) return impl(input, p === undefined ? init : { ...init, proxy: p })
+    if (impl) {
+      // [RA-26/D9] 宿主注入的 fetch 同样要吃代理。
+      // 旧实现把 p 原样传下去：p===undefined 时等于把「用什么代理」完全交给
+      // 注入实现自己决定，而它通常只认 NODE_USE_ENV_PROXY / 全局 dispatcher。
+      // 本机实测（routing/2026-12-30）出现过 3 连 getaddrinfo ENOTFOUND
+      // xiaohuanxiong.com：注入 fetch 直连、DNS 解析不了，插件却以为代理已生效。
+      // 这里在未显式指定代理时主动解析 env 代理并显式下发。
+      const explicit = p === undefined ? envProxyUrlFor(input) || "" : p
+      return impl(input, { ...init, proxy: explicit })
+    }
     if (p === undefined) {
       if (typeof Bun === "undefined" && globalThis.fetch === nativeFetch) {
         const envProxy = envProxyUrlFor(input)
@@ -283,6 +306,16 @@ async function hostFetch(input, init = {}) {
       // 代理连接失败 = 请求没有出本机，POST 重发安全；改直连再试一次
       dbg("proxy_fallback_direct", { reason: msg.slice(0, 120) })
       return await call("")
+    }
+    // [RA-26/D9] 反向兜底：直连被 DNS 挡住、但本机明明配了代理时，改走 env 代理。
+    // 旧实现只做了 代理→直连 一个方向，于是「系统代理开着但进程直连」的机器上
+    // 全部请求都是 ENOTFOUND，用户看到的就是「插件不能用」。
+    if (sel === "" && /ENOTFOUND|EAI_AGAIN|ENETUNREACH|EHOSTUNREACH/i.test(msg)) {
+      const envProxy = envProxyUrlFor(input)
+      if (envProxy) {
+        dbg("direct_fallback_proxy", { reason: msg.slice(0, 120) })
+        return await call(envProxy)
+      }
     }
     throw e
   }
@@ -347,11 +380,118 @@ async function restrictedAnswer(res, signInState) {
   )
 }
 
+// 厂商内容安全闸：实测 400 `Inappropriate input/output rejected for security
+// reasons`（无业务码、无 Retry-After）。它不是账号限制（200109）、不是积分
+// 不足、也不是客户端参数错误：`provider test` 的短提示词永远过，真实对话
+// 的长系统提示词会被判——这正是本机「测试通过、对话就失败」的形态。
+// 座位 = 一段独立会话，实测同一条对话换一个座位就能过，所以处置是
+// 「换座位重发一次」，绝不写账号冷却（内容问题写 3h 冷却会把好账号静默停掉）。
+const VENDOR_CODE_WORDS = new Set(["200001", "200003", "200109", "200113", "100004"])
+const SAFETY_WORDS = /inappropriate\s+input\s*\/?\s*output|rejected\s+for\s+security\s+reasons|内容安全|安全审核|违规内容|不当内容|内容不合规/i
+
+function safetyRejectedSaid(payload, text) {
+  // 有明确业务码的信封走各自的码（登录过期/账号限制/限流/模型不支持），别在这里抢判
+  const codes = [payload?.code, payload?.error?.code]
+    .map((c) => (c == null ? "" : String(c).trim()))
+    .filter(Boolean)
+  if (codes.some((c) => VENDOR_CODE_WORDS.has(c))) return false
+  const t = String(text ?? "")
+  if (SAFETY_WORDS.test(t)) return true
+  return [payload?.message, payload?.msg, payload?.error?.message].some(
+    (m) => typeof m === "string" && SAFETY_WORDS.test(m),
+  )
+}
+
+// safetyRejectedAnswer 只探测、不消费原响应（clone 读取），换不到座位时
+// 宿主拿到的仍是厂商原文与原状态码。
+async function safetyRejectedAnswer(res) {
+  if (res.status !== 400 && res.status !== 403) return null
+  let text = ""
+  try {
+    text = (await readTextLimited(res.clone(), 64 * 1024)).text
+  } catch {
+    return null
+  }
+  let payload = null
+  try {
+    payload = JSON.parse(text)
+  } catch {}
+  if (!safetyRejectedSaid(payload, text)) return null
+  return { said: vendorErrorText(payload, "") || text.trim().slice(0, 500) }
+}
+
 // 上游 HTTP 200 藏业务码：厂商的 auth/points API 就是这个信封（code!==0 即
 // 失败，200001/200003 登录过期，200109 账号限制）。chat 路径不归一的话，
 // 错误信封会被当 200 成功透传：provider test 假 ✓、AI SDK 空回复、过期账号
 // 永远不被标记（skill A1/F3）。OpenAI 形状的成功体没有 code 字段，不受影响。
 const ENVELOPE_SUCCESS_CODES = new Set(["0", "200"])
+// [D5] 非数字业务码里的「成功词」：命中原样透传（`{"code":"ok"}` 是成功体）。
+const ENVELOPE_SUCCESS_WORDS = new Set(["0", "200", "ok", "success", "succeed", "succeeded", "true", "none"])
+// [D5] 鉴权词表：只有**码或文案明确指向登录态**才判 401。别用泛化正则把「模型要
+// 付费令牌/套餐不支持」这类模型级错误写成整账号掉登录（skill A5）。
+const ENVELOPE_AUTH_RE =
+  /(unauthori[sz]ed|unauthenticated|invalid[\s_-]?token|token[\s_-]?(expired|invalid|required|missing)|not[\s_-]?logged[\s_-]?in|login[\s_-]?(required|expired|invalid)|sign[\s_-]?in[\s_-]?(required|expired)|session[\s_-]?(expired|invalid)|auth[a-z]*[\s_-]?(failed|required|expired|invalid))/i
+/**
+ * [D5/D6] 统一的「假成功信封」判据（HTTP 200 JSON 与 SSE data 帧共用）。
+ * 返回 { status, code, message, rateLimited, type }；null = 真成功，原样透传。
+ * 覆盖五类真实失败形状：数字码、非数字业务码、success:false、
+ * error_code+error_msg、error 对象/字符串（skill A1/AC4/A9）。
+ */
+function envelopeFailureOf(payload) {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return null
+  const errRaw = payload.error
+  const errObj = errRaw && typeof errRaw === "object" && !Array.isArray(errRaw) && Object.keys(errRaw).length ? errRaw : null
+  const errStr = typeof errRaw === "string" ? errRaw.trim() : ""
+  const rawCode = payload.code ?? errObj?.code ?? payload.error_code ?? payload.errorCode
+  const code = rawCode == null ? "" : String(rawCode).trim()
+  const text = [payload.message, payload.msg, payload.detail, payload.error_msg, errObj?.message, errStr]
+    .filter((v) => typeof v === "string" && v.trim())
+    .join(" ")
+  const boolFail = payload.success === false || payload.success === "false" || payload.ok === false
+  // error_msg / msg_detail 单独出现也算失败信号（有些网关只给文案不给码）。
+  const frameSaid =
+    payload.error_code != null || payload.errorCode != null || (typeof payload.error_msg === "string" && payload.error_msg.trim())
+  if (!code && !boolFail && !errObj && !errStr && !frameSaid) return null
+  let status = 400
+  let outCode = code || "upstream_envelope_failed"
+  let rateLimited = false
+  if (/^-?\d+$/.test(code)) {
+    if (ENVELOPE_SUCCESS_CODES.has(code)) return null
+    const num = Number(code)
+    // 未知业务码 → 400 而不是 502：502 会被 classifyTransient 当瞬态错误白重试
+    // （确定性业务失败重试不会变好，还多撞上游）。200113 是短时限流，必须归一为 429。
+    status = num === 200001 || num === 200003 ? 401 : num === RESTRICTED_CODE ? 429 : RATE_LIMIT_CODES.has(num) ? 429 : 400
+    outCode = num
+    rateLimited = RATE_LIMIT_CODES.has(num)
+  } else {
+    if (code && ENVELOPE_SUCCESS_WORDS.has(code.toLowerCase())) return null
+    if ((code && ENVELOPE_AUTH_RE.test(code)) || ENVELOPE_AUTH_RE.test(text)) {
+      status = 401
+      outCode = code || "upstream_auth_failed"
+    }
+  }
+  const fallback = code
+    ? `code=${code}`
+    : typeof payload.error_msg === "string" && payload.error_msg.trim()
+      ? payload.error_msg.trim()
+      : payload.error_code != null || payload.errorCode != null
+        ? `error_code=${payload.error_code ?? payload.errorCode}`
+        : "上游返回失败信封"
+  return {
+    status,
+    code: outCode,
+    rateLimited,
+    message: vendorErrorText(payload, fallback),
+    type: status === 401 ? "authentication_error" : status === 429 ? "rate_limit_error" : "api_error",
+  }
+}
+
+// [D6] SSE 单帧错误归一：复用 envelopeFailureOf，只输出 AI SDK 认识的 error 帧形状。
+function vendorErrorOf(obj) {
+  const fail = envelopeFailureOf(obj)
+  return fail ? { message: fail.message, type: fail.type, code: fail.code } : null
+}
+
 async function normalizeEnvelope(res, { textPlain = true } = {}) {
   if (res.status !== 200) return res
   const ct = (res.headers.get("content-type") || "").toLowerCase()
@@ -373,67 +513,129 @@ async function normalizeEnvelope(res, { textPlain = true } = {}) {
     return res
   }
   if (!payload || typeof payload !== "object" || Array.isArray(payload)) return res
-  const raw = payload.code ?? payload.error?.code
-  if (raw == null) return res
-  const code = String(raw).trim()
-  if (!/^-?\d+$/.test(code) || ENVELOPE_SUCCESS_CODES.has(code)) return res
+  const fail = envelopeFailureOf(payload)
+  if (!fail) return res
   res.body?.cancel().catch(() => {})
-  const num = Number(code)
-  // 未知业务码 → 400 而不是 502：502 会被 classifyTransient 当瞬态错误
-  // 白重试 3 次（确定性业务失败重试不会变好，还多撞上游 3 次）。
-  // 与 marvis 3000100→400 同一先例（battle-tested M 章）。
-  // F4：200113 是短时限流（usage.jsonl 12-16 实测「短时间内使用量较高 [200113]」），
-  // 走 HTTP 200 信封时必须归一为 429（可退避、带 Retry-After），不能落成确定性 400。
-  const status = num === 200001 || num === 200003 ? 401 : num === RESTRICTED_CODE ? 429 : RATE_LIMIT_CODES.has(num) ? 429 : 400
-  const message = vendorErrorText(payload, `code=${code}`)
   const headers = { "Content-Type": "application/json" }
-  if (status === 401) headers["X-Magpie-Sign-In"] = "expired"
-  if (status === 429 && RATE_LIMIT_CODES.has(num)) headers["Retry-After"] = String(rateLimitRestS())
+  if (fail.status === 401) headers["X-Magpie-Sign-In"] = "expired"
+  if (fail.status === 429 && fail.rateLimited) headers["Retry-After"] = String(rateLimitRestS())
   return new Response(
-    JSON.stringify({ error: { message, type: status === 401 ? "authentication_error" : RATE_LIMIT_CODES.has(num) ? "rate_limit_error" : "api_error", code: num } }),
-    { status, headers },
+    JSON.stringify({ error: { message: fail.message, type: fail.type, code: fail.code } }),
+    { status: fail.status, headers },
   )
 }
 
 // 第二十二轮：旧三元 `darwin ? mac : windows` 把 Linux（及任何非 mac）一律
 // 报成 desktop-windows——Linux 宿主上的 web API 调用谎报平台。补 linux 分支。
+// [RA-26 / MITM 2027-01-01] 官方客户端有**两套独立身份命名空间**，不可互换：
+//   · 非 chat（Electron/Chromium 主进程、runtime/hb、web API）：
+//     X-Client-Name=raccoon-work / Platform=desktop-windows（无 arch） / Version=1.3.9（裸号）
+//     证据 build/electron/main/remote/connectors/mobile/device/desktopDeviceIdentity.js:17-28、
+//     抓包 seq 16/28/85/107/305。
+//   · Box-Agent Python chat（/api/web/llm/v2/chat/completions）：
+//     x-client-name=@raccoon/office-desktop / platform=desktop-windows-x64（带 arch） /
+//     version=v1.3.9（带 v 前缀）。证据抓包 seq 309/310/320/335。
+// 本函数服务于非 chat 路径，因此保持三选一、无 arch 后缀。
 const desktopPlatform = (plat = process.platform) =>
-  plat === "darwin" ? "desktop-mac" : plat === "linux" ? "desktop-linux" : "desktop-windows"
+  plat === "darwin" ? "desktop-macos" : plat === "linux" ? "desktop-linux" : "desktop-windows"
 const desktopHeaders = () => ({
+  // [RA-26] 非 chat 路径四件套（抓包 seq 85/107/305 实证）：
+  //   X-Client-Name    = package.json 的 clientName（"raccoon-work"）
+  //   X-Client-Platform= desktop-windows / desktop-macos / desktop-linux（无 arch 后缀）
+  //   X-Client-Version = app.getVersion()（裸版本号，无 "v" 前缀）
+  //   X-Client-Page    = 当前一级路由
+  "X-Client-Name": clientPackage(),
   "X-Client-Platform": desktopPlatform(),
-  // 第二十二轮：版本与 chat 路径同源（CLIENT_APP_VERSION），旧硬编码 v1.0.0
-  // 让 setting_info/claim/onboarding 这些 web API 调用冒充一个过时客户端，
-  // 与精心维护的桌面端身份（BUG-G：非官方/过时头触发 200109）不一致。
-  "X-Client-Version": `v${clientAppVersion()}`,
+  "X-Client-Version": clientAppVersion(),
 })
 
 // ---- 桌面客户端的出网请求头 -------------------------------------------------
 // 审计 BUG-G：fork 原实现把宿主/agent 的入站头整体转发给上游（实测
-// User-Agent: dsh-agent/...、X-Forwarded-For 都原样带出去）。上游用小浣熊
-// 桌面端 1.3.0 的内置 agent（openai-python 2.8.0）发请求；"检测到异常调用
-// 或非官方客户端访问"的限制码 200109 正是靠这些头判断的。这里只发桌面客户端
+// User-Agent: dsh-agent/...、X-Forwarded-For 都原样带出去）。这里只发桌面客户端
 // 自己那组头，会话/鉴权/追踪头随后单独加上，入站头只用来读会话 id。
+//
+// [RA-26 / MITM 2027-01-01 更正] 上面这段旧结论已被一手抓包证伪：
+//   · 官方 chat 确实由 Box-Agent（AsyncOpenAI 2.8.0 / Python SDK）发出，自带
+//     `AsyncOpenAI/Python 2.8.0` UA 与全套 `X-Stainless-*` 头（seq 309/310/320/335）。
+//   · `X-RACCOON-Session-ID` / `X-RACCOON-Turn-ID` / `X-RACCOON-Title` 真实存在，
+//     但形态是 UUIDv7 / 纯 UUID / 会话标题；`X-RACCOON-Call-Kind` 只出现在
+//     title_generate / utility / memory_experience 辅助调用，主对话不带。
+//   · `X-Client-Device-Id` / `X-Raccoon-Runtime-Id` 只在非 chat 链路出现，
+//     chat 路径带它们属于跨通道串味（风控关联抓手），已从 chat 模板删除。
+//   证据：tmp/raccoon-capture/docs/network-capture.md、
+//         tmp/raccoon-capture/raw/evidence/network_capture_full_redacted.jsonl
+//   （`X-Raccoon-Runtime-Id` 输入是官方 user uuid，与 cred.uid/accountId 不同源，
+//     故 chat 模板不再自行构造。）
 // F16：客户端指纹全部可被环境变量覆盖（厂商升级后只改配置，不必改代码）。
 // 调用时读取，改完对下一个请求生效。
 const envText = (name, fallback) => {
   const v = String(process.env[name] ?? "").trim()
   return v || fallback
 }
-const clientAppVersion = () => envText("RACCOON_CLIENT_VERSION", "1.3.0")
-const clientPackage = () => envText("RACCOON_CLIENT_PACKAGE", "@raccoon/office-desktop")
+
+// 已装官方客户端的真实版本号：优先读它的 package.json，读不到再退回基线。
+// 这样厂商升级客户端后自动跟上，不会像旧版那样写死 1.3.0 冒充过时客户端。
+let installedClientVersion
+function installedClientVersionOf() {
+  if (installedClientVersion !== undefined) return installedClientVersion
+  installedClientVersion = ""
+  const roots = []
+  for (const base of [
+    process.env.RACCOON_DESKTOP_ROOT,
+    process.env.PROGRAMFILES,
+    process.env["PROGRAMFILES(X86)"],
+    process.env.LOCALAPPDATA,
+  ]) {
+    const b = String(base ?? "").trim()
+    if (!b) continue
+    roots.push(join(b, "@raccoonoffice-desktop"), join(b, "raccoonoffice-desktop"))
+  }
+  for (const root of roots) {
+    try {
+      const meta = JSON.parse(readFileSync(join(root, "package.json"), "utf8"))
+      const v = String(meta?.version ?? "").trim()
+      if (/^\d+\.\d+\.\d+/.test(v)) {
+        installedClientVersion = v
+        return v
+      }
+    } catch {}
+  }
+  return installedClientVersion
+}
+
+const CLIENT_VERSION_BASELINE = "1.3.9"
+const clientAppVersion = () => envText("RACCOON_CLIENT_VERSION", installedClientVersionOf() || CLIENT_VERSION_BASELINE)
+// 官方客户端有两条路径、两种版本格式，不能混：
+//   · Electron 主进程 shared/client/requestHeaders.js:buildClientHeaders 用
+//     `'X-Client-Version': app.getVersion()` —— **裸版本号**（1.3.9），不带 v。
+//   · Box-Agent（chat 实际发起方）box_agent/client_info.py:131-142 用
+//     `('x-client-version', version)`，该值经 /^v?(0|[1-9][0-9]*)\./ 校验且官方下发
+//     时**带 v 前缀**（v1.3.9）。
+// 因此 web API 用裸号、chat 用带 v 号，各自对齐各自的官方来源。
+const clientAppVersionForChat = () => (/^v/i.test(clientAppVersion()) ? clientAppVersion() : `v${clientAppVersion()}`)
+// 非 chat 路径的 X-Client-Name：package.json 的 clientName（抓包 seq 85/107/305）。
+const clientPackage = () => envText("RACCOON_CLIENT_PACKAGE", "raccoon-work")
+// chat 路径的 x-client-name：Box-Agent 的真实值（抓包 seq 309/310/320/335）。
+const chatClientPackage = () => envText("RACCOON_CHAT_CLIENT_PACKAGE", "@raccoon/office-desktop")
+const clientChannel = () => envText("RACCOON_CLIENT_CHANNEL", "official")
 const openaiPython = () => envText("RACCOON_OPENAI_PYTHON", "2.8.0")
 const cpythonVersion = () => envText("RACCOON_CPYTHON", "3.12.13")
 const readTimeoutS = () => envText("RACCOON_READ_TIMEOUT_S", "1200.0")
 
-const clientPlatformName = (plat = process.platform, arch = process.arch) => {
-  const os = plat === "darwin" ? "macos" : plat === "win32" ? "windows" : plat === "linux" ? "linux" : "unknown"
-  const a = arch === "ia32" ? "x86" : ["x64", "arm", "arm64"].includes(arch) ? arch : "unknown"
-  return `desktop-${os}-${a}`
+// 非 chat 平台值三选一、无 arch 后缀；chat 平台值带 arch 后缀。
+const clientPlatformName = (plat = process.platform, _arch = process.arch) => desktopPlatform(plat)
+const chatClientPlatform = (plat = process.platform, arch = process.arch) => {
+  const a = arch === "arm64" ? "arm64" : arch === "ia32" ? "ia32" : "x64"
+  if (plat === "win32") return `desktop-windows-${a}`
+  if (plat === "darwin") return `desktop-macos-${a}`
+  if (plat === "linux") return `desktop-linux-${a}`
+  return desktopPlatform(plat)
 }
 const stainlessOS = (plat = process.platform) =>
   plat === "darwin" ? "MacOS" : plat === "win32" ? "Windows" : plat === "linux" ? "Linux" : `Other:${plat}`
+// Box-Agent 的 X-Stainless-Arch 来自 Python platform.machine()：AMD64 → other:amd64（seq 310）。
 const stainlessArch = (arch = process.arch) =>
-  arch === "arm64" ? "arm64" : arch === "x64" ? "x64" : arch === "ia32" ? "x32" : arch === "arm" ? "arm" : `other:${arch}`
+  arch === "arm64" ? "arm64" : arch === "x64" ? "other:amd64" : arch === "ia32" ? "x32" : arch === "arm" ? "arm" : `other:${arch}`
 
 let systemVersionRead
 function systemVersion(plat = process.platform) {
@@ -450,7 +652,88 @@ function systemVersion(plat = process.platform) {
   return systemVersionRead
 }
 
-function clientChatHeaders(plat = process.platform, arch = process.arch) {
+// X-Raccoon-Runtime-Id：HMAC-SHA256(uuid, floor(now/300000))，输出 UUID v4 形状。
+// 官方实现见 runtimeHeartbeat.js:12-28 —— 5 分钟一个窗口：同窗口内稳定、跨窗口变化。
+// uuid 用账号标识（uid/accountId）派生，没有真实 uuid 时也能给出稳定值。
+function raccoonRuntimeId(uuid, nowMs = Date.now()) {
+  const key = String(uuid ?? "").trim().toLowerCase()
+  if (!key) return ""
+  try {
+    const window = Math.floor(nowMs / 300000)
+    const bytes = Buffer.from(createHmac("sha256", key).update(String(window), "utf8").digest().subarray(0, 16))
+    bytes[6] = (bytes[6] & 0x0f) | 0x80
+    bytes[8] = (bytes[8] & 0x3f) | 0x80
+    const hex = bytes.toString("hex")
+    return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join("-")
+  } catch {
+    return ""
+  }
+}
+
+// X-Client-Device-Id：优先复用已装官方客户端的**真实**设备 ID（同机即同设备，
+// 指纹与官方完全一致）；读不到才自己生成一枚并落盘，此后不变
+// （官方 desktopDeviceIdentity.js:66-124 同语义）。
+function desktopDeviceIdentityCandidates(home = homedir(), platform = process.platform, env = process.env) {
+  const appData = appDataDir(home, platform, env)
+  return [
+    join(appData, "office-raccoon", "desktop-device-identity.json"),
+    join(home, ".office-raccoon", "desktop-device-identity.json"),
+  ]
+}
+let deviceIdCache
+function clientDeviceId() {
+  const forced = envText("RACCOON_CLIENT_DEVICE_ID", "")
+  if (forced) return forced
+  if (deviceIdCache !== undefined) return deviceIdCache
+  deviceIdCache = ""
+  for (const p of desktopDeviceIdentityCandidates()) {
+    try {
+      const j = JSON.parse(readFileSync(p, "utf8"))
+      const id = String(j?.clientDeviceId ?? "").trim()
+      if (/^[0-9a-zA-Z-]{8,64}$/.test(id)) {
+        deviceIdCache = id
+        return id
+      }
+    } catch {}
+  }
+  const file = envText(
+    "RACCOON_DEVICE_ID_FILE",
+    join(process.env.MAGPIE_CONFIG_DIR || join(homedir(), ".config", "magpie"), "raccoon-device-id.json"),
+  )
+  try {
+    const j = JSON.parse(readFileSync(file, "utf8"))
+    const id = String(j?.clientDeviceId ?? "").trim()
+    if (/^[0-9a-zA-Z-]{8,64}$/.test(id)) {
+      deviceIdCache = id
+      return id
+    }
+  } catch {}
+  const id = randomUUID()
+  try {
+    mkdirSync(dirname(file), { recursive: true })
+    writeFileSync(
+      file,
+      JSON.stringify({ schemaVersion: 1, clientDeviceId: id, createdAt: new Date().toISOString() }, null, 2) + "\n",
+      { mode: 0o600 },
+    )
+  } catch {}
+  deviceIdCache = id
+  return id
+}
+
+// 指纹模式（RACCOON_FINGERPRINT）：
+//   relay   —— 与官方 chat 中继逐字节一致：只发 content-type（+流式的 Accept）
+//   official —— 与官方 Box-Agent 发出的请求同形（默认）
+//   relay    —— 只发 content-type（Electron 侧 startHostedModelRelay 的转发形状）
+//   legacy   —— 0.4.27 的原样行为，仅用于 A/B 对照
+//   minimal  —— 只发 content-type，不带任何身份头
+const FINGERPRINT_MODES = new Set(["official", "relay", "legacy", "minimal"])
+const fingerprintMode = () => {
+  const v = String(process.env.RACCOON_FINGERPRINT ?? "").trim().toLowerCase()
+  return FINGERPRINT_MODES.has(v) ? v : "official"
+}
+
+function legacyOpenAiHeaders(plat = process.platform, arch = process.arch) {
   const h = {
     Accept: "application/json",
     "Content-Type": "application/json",
@@ -472,6 +755,91 @@ function clientChatHeaders(plat = process.platform, arch = process.arch) {
   const os = systemVersion(plat)
   if (os) h["x-client-os-version"] = os
   return h
+}
+
+function clientChatHeaders(plat = process.platform, arch = process.arch, accountUuid = "", nowMs = Date.now()) {
+  const mode = fingerprintMode()
+  if (mode === "legacy") return legacyOpenAiHeaders(plat, arch)
+  const h = { "Content-Type": "application/json" }
+  if (mode === "minimal" || mode === "relay") return h
+  // 官方 openai SDK 默认带 Accept: application/json；流式由响应侧决定（seq 310 实证）。
+  h["Accept"] = "application/json"
+  // ── official：逐项对齐 Box-Agent（AsyncOpenAI 2.8.0）真实 chat 请求头 ──────
+  // 证据：MITM 抓包 seq=309/310/320/335，报告 tmp/raccoon-capture/docs/network-capture.md。
+  // 两套身份不可混用：非 chat 是 raccoon-work/desktop-windows/1.3.9，
+  // chat 是 @raccoon/office-desktop/desktop-windows-x64/v1.3.9。
+  // chat 路径不发 x-client-device-id / X-Raccoon-Runtime-Id（仅非 chat 链路）。
+  h["User-Agent"] = `AsyncOpenAI/Python ${openaiPython()}`
+  h["x-stainless-lang"] = "python"
+  h["x-stainless-package-version"] = openaiPython()
+  h["x-stainless-os"] = stainlessOS(plat)
+  h["x-stainless-arch"] = stainlessArch(arch)
+  h["x-stainless-runtime"] = "CPython"
+  h["x-stainless-runtime-version"] = cpythonVersion()
+  h["x-stainless-async"] = "async:asyncio"
+  h["x-stainless-retry-count"] = "0"
+  h["x-stainless-read-timeout"] = readTimeoutS()
+  h["x-client-name"] = chatClientPackage()
+  h["x-client-platform"] = chatClientPlatform(plat, arch)
+  h["x-client-version"] = clientAppVersionForChat()
+  h["x-client-channel"] = clientChannel()
+  const os = systemVersion(plat)
+  if (os) h["x-client-os-version"] = os
+  h["X-Stainless-Raw-Response"] = "true"
+  return h
+}
+
+// [sidecar] 官方 Box-Agent（抓包附录 A）的出网头顺序与混合大小写。
+// 旧 `new Headers()` 会强制全小写 + 字典序；Python sidecar 用有序对象直传，
+// 可把这层残差也抹掉。clientChatHeaders() 的返回值本身不变（既有测试契约）。
+const CHAT_HEADER_ORDER = [
+  "Accept",
+  "Content-Type",
+  "User-Agent",
+  "X-Stainless-Lang",
+  "X-Stainless-Package-Version",
+  "X-Stainless-OS",
+  "X-Stainless-Arch",
+  "X-Stainless-Runtime",
+  "X-Stainless-Runtime-Version",
+  "Authorization",
+  "X-Stainless-Async",
+  "X-RACCOON-Session-ID",
+  "X-RACCOON-Turn-ID",
+  "X-RACCOON-Title",
+  "x-client-name",
+  "x-client-platform",
+  "x-client-version",
+  "x-client-os-version",
+  "x-client-channel",
+  "X-Stainless-Raw-Response",
+  "x-stainless-retry-count",
+  "x-stainless-read-timeout",
+]
+const CHAT_HEADER_CASE = {
+  "x-stainless-lang": "X-Stainless-Lang",
+  "x-stainless-package-version": "X-Stainless-Package-Version",
+  "x-stainless-os": "X-Stainless-OS",
+  "x-stainless-arch": "X-Stainless-Arch",
+  "x-stainless-runtime": "X-Stainless-Runtime",
+  "x-stainless-runtime-version": "X-Stainless-Runtime-Version",
+  "x-stainless-async": "X-Stainless-Async",
+}
+function orderedChatHeaders(base, cred, session, parsedBody) {
+  const canonical = {}
+  for (const [k, v] of Object.entries(base || {})) canonical[CHAT_HEADER_CASE[k.toLowerCase()] || k] = String(v)
+  canonical.Authorization = "Bearer " + cred.access
+  if (session) {
+    canonical["X-RACCOON-Session-ID"] = session
+    const turn = turnOf(session, parsedBody)
+    if (turn) canonical["X-RACCOON-Turn-ID"] = turn
+    const title = safeTitle(firstUserText(parsedBody))
+    if (title) canonical["X-RACCOON-Title"] = title
+  }
+  const out = {}
+  for (const k of CHAT_HEADER_ORDER) if (k in canonical) out[k] = canonical[k]
+  for (const [k, v] of Object.entries(canonical)) if (!(k in out)) out[k] = v
+  return out
 }
 
 // 静态兜底表已移到 src/fallback-models.mjs（F17）：2026-12-20 活体目录快照，
@@ -1203,6 +1571,14 @@ function shapeChatBody(bodyText, thinking, dedupe = false, minBytes = 1024) {
       changed = true
     }
   }
+  // MITM 2027-01-01：官方 chat 请求体不含 stream / stream_options / reasoning_effort；
+  // SSE 由服务端默认返回。本地 wantsStream 在 shapeChatBody 之前已从原始 body 读取。
+  for (const k of ["stream", "stream_options", "reasoning_effort"]) {
+    if (k in body) {
+      delete body[k]
+      changed = true
+    }
+  }
   if (dedupe && Array.isArray(body.messages) && body.messages.length >= 2) {
     const bytes = typeof Buffer !== "undefined" ? Buffer.byteLength(bodyText, "utf8") : new TextEncoder().encode(bodyText).length
     if (bytes >= minBytes) {
@@ -1588,15 +1964,13 @@ function rewriteSseModel(res, requestedModel, signInHeader, wantsStream = false,
     try {
       const obj = JSON.parse(dataStr)
       if (obj && typeof obj === "object" && !Array.isArray(obj)) {
-        // SSE 里的业务拒绝帧（{code:非零, 无 choices}）：转成 error 帧让
-        // AI SDK 抛错，而不是当无 choices 的空 chunk 静默吞掉
-        //（minimax-code BUG #146 同款；厂商是否真发待实测，防御性处理）。
-        const raw = obj.code ?? obj.error?.code
-        const code = raw == null ? "" : String(raw).trim()
-        if (/^-?\d+$/.test(code) && !ENVELOPE_SUCCESS_CODES.has(code) && !obj.choices) {
-          return "data: " + JSON.stringify({
-            error: { message: vendorErrorText(obj, `code=${code}`), type: "api_error", code: Number(code) },
-          })
+        // [D6] SSE 错误帧归一：数字码 / error_code / error 对象或字符串 / success:false
+        // 同一口径（与 normalizeEnvelope 共用 envelopeFailureOf）。choices 只有**非空
+        // 数组**才算真有内容，`choices: []` 不给错误帧豁免（skill AC9）。
+        const bad = vendorErrorOf(obj)
+        const hasChoices = Array.isArray(obj.choices) ? obj.choices.length > 0 : !!obj.choices
+        if (bad && !hasChoices) {
+          return "data: " + JSON.stringify({ error: bad })
         }
         if ("model" in obj && obj.model !== requestedModel) {
           obj.model = requestedModel
@@ -1650,6 +2024,89 @@ function rewriteSseModel(res, requestedModel, signInHeader, wantsStream = false,
   headers.delete("content-length")
   headers.delete("content-encoding") // SSE 字节被逐行改写，原压缩流已失效
   return new Response(stream, { status: res.status, statusText: res.statusText, headers })
+}
+
+// [D6] SSE 帧内错误必须在治理层之前识别：HTTP 200 + text/event-stream 里的
+// {"code":200109} / {"error_code":...} / {"success":false} / {"error_msg":...}
+// 若等到 rewriteSseModel 才转 error 帧，local hold / 401 刷新 / 429 Retry-After
+// 全都不会触发（200109 全局停发失效）。这里用 tee 双分支对首帧做有界预读：
+// 命中错误帧 → 取消上游并把真实状态码交回主循环；未命中 → 原样流式交给下游，
+// 不等待流结束，保持 SSE 语义（对首字节仅增加 ≤250ms 判定窗口）。
+const SSE_PREFLIGHT_MAX_CHARS = 64 * 1024
+const SSE_PREFLIGHT_FIRST_MS = 5000
+const SSE_PREFLIGHT_IDLE_MS = 250
+async function sseErrorGate(res) {
+  if (!res || res.status !== 200 || !res.body || typeof res.body.tee !== "function") return res
+  const ct = String(res.headers.get("content-type") || "").toLowerCase()
+  if (!ct.includes("text/event-stream")) return res
+  let peek
+  let hostBranch
+  try {
+    ;[peek, hostBranch] = res.body.tee()
+  } catch {
+    return res
+  }
+  const reader = peek.getReader()
+  const dec = new TextDecoder()
+  let buf = ""
+  let idleTimer = null
+  let idleReject = null
+  const idle = new Promise((_, rej) => { idleReject = rej })
+  idle.catch(() => {})
+  const arm = (ms) => {
+    if (idleTimer) clearTimeout(idleTimer)
+    idleTimer = setTimeout(() => idleReject(null), ms)
+    idleTimer.unref?.()
+  }
+  try {
+    arm(SSE_PREFLIGHT_FIRST_MS)
+    while (buf.length < SSE_PREFLIGHT_MAX_CHARS) {
+      const { done, value } = await Promise.race([reader.read(), idle])
+      if (done) break
+      arm(SSE_PREFLIGHT_IDLE_MS)
+      buf += dec.decode(value, { stream: true })
+      // 已出现完整 SSE 帧（空行收帧）就立刻判定，不等后续生成。
+      if (/\r?\n\r?\n/.test(buf)) break
+    }
+  } catch {
+    // 预读超时/取消：按无错误帧处理，保留 hostBranch 原样流式透传
+  } finally {
+    if (idleTimer) clearTimeout(idleTimer)
+    try { reader.cancel().catch(() => {}) } catch {}
+  }
+  for (const line of buf.split(/\r?\n/)) {
+    if (!line.startsWith("data:")) continue
+    const d = line.slice(5).trim()
+    if (!d || d === "[DONE]") continue
+    let obj
+    try {
+      obj = JSON.parse(d)
+    } catch {
+      continue
+    }
+    const fail = envelopeFailureOf(obj)
+    const hasChoices = obj && typeof obj === "object" && !Array.isArray(obj)
+      ? Array.isArray(obj.choices) ? obj.choices.length > 0 : !!obj.choices
+      : false
+    if (fail && !hasChoices) {
+      try { hostBranch.cancel().catch(() => {}) } catch {}
+      const headers = { "Content-Type": "application/json" }
+      if (fail.status === 401) headers["X-Magpie-Sign-In"] = "expired"
+      if (fail.status === 429 && fail.rateLimited) headers["Retry-After"] = String(rateLimitRestS())
+      // 200109 带 [200109] 与厂商原文，让 restrictedAnswer 全局停发 + 落盘冷却。
+      return new Response(
+        JSON.stringify({
+          error: {
+            message: `${fail.message}${fail.code === RESTRICTED_CODE ? ` [${RESTRICTED_CODE}]` : ""}`,
+            type: fail.type,
+            code: fail.code,
+          },
+        }),
+        { status: fail.status, headers },
+      )
+    }
+  }
+  return new Response(hostBranch, { status: res.status, statusText: res.statusText, headers: new Headers(res.headers) })
 }
 
 // ---- Usage, Check-in & Onboarding -------------------------------------------
@@ -2598,7 +3055,6 @@ async function performCheckIn(a, save) {
     const cinfo = dailyClaimInfo(
       await apiGetJson("/api/web/office/v3/setting_info", token, {
         ...desktopHeaders(),
-        "X-Raccoon-Language": "zh",
       }),
     )
     claim = cinfo.status
@@ -2621,7 +3077,6 @@ async function performCheckIn(a, save) {
         const after = dailyClaimInfo(
           await apiGetJson("/api/web/office/v3/setting_info", token, {
             ...desktopHeaders(),
-            "X-Raccoon-Language": "zh",
           }),
         )
         if (after.status === "claimed") claim = "claimed"
@@ -2947,6 +3402,30 @@ function uuidish(seed) {
   return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`
 }
 
+// MITM 2027-01-01：官方 X-RACCOON-Session-ID 为 UUIDv7（毫秒时间戳前缀），
+// X-RACCOON-Turn-ID 为纯 UUID，无 -turn-N 后缀（seq 309/310/320/335）。
+function uuidv7(now = Date.now()) {
+  const b = Buffer.alloc(16)
+  let t = BigInt(now)
+  for (let i = 5; i >= 0; i--) { b[i] = Number(t & 0xffn); t >>= 8n }
+  randomBytes(10).copy(b, 6)
+  b[6] = (b[6] & 0x0f) | 0x70
+  b[8] = (b[8] & 0x3f) | 0x80
+  const h = b.toString("hex")
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`
+}
+const sessionIdCache = new Map()
+const turnIdCache = new Map()
+function stableUuid(cache, key) {
+  if (!key) return ""
+  const hit = cache.get(key)
+  if (hit) return hit
+  const v = uuidv7()
+  if (cache.size > 512) cache.clear()
+  cache.set(key, v)
+  return v
+}
+
 function textOfContent(content) {
   if (typeof content === "string") return content
   if (!Array.isArray(content)) return ""
@@ -2971,21 +3450,39 @@ function firstUserText(body) {
   return textOfContent(messages.find((message) => message?.role === "user")?.content).trim()
 }
 
+// safeTitle keeps X-RACCOON-Title inside the upstream gateway's printable-ASCII
+// header contract. Raw user text can contain CJK, CR/LF, control chars or long
+// strings, which the gateway rejects with 502 "Header 'X-RACCOON-Title' has
+// invalid value" (seen on both codex and dsh routes). The official client uses
+// "Box-Agent" whenever a title is not yet available, so fall back to it for
+// non-ASCII-only input; empty input still emits no title header.
+function safeTitle(text) {
+  const raw = String(text ?? "")
+  if (!raw.trim()) return ""
+  const cleaned = raw
+    .replace(/[\r\n\t]+/g, " ")
+    .replace(/[^\x20-\x7e]/g, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 32)
+  return cleaned || "Box-Agent"
+}
+
 // sessionFor is the conversation id one request goes out under: the session the
 // host names, or, when it names none, one derived from the account and the
 // conversation's first user message so every turn of that conversation reuses
 // the same id.
 function sessionFor(headers, body, account) {
   const host = sessionFromHeaders(headers)
-  if (host) return host
+  if (host) return stableUuid(sessionIdCache, `host|${host}`)
   const stamp = conversationStamp(body, account)
   return stamp ? derivedSessionOf(stamp) : ""
 }
 
 // derivedSessionOf names a conversation the host gave no session for, in the
-// plain UUID shape the desktop client's fallback session id has.
+// UUIDv7 shape seen in MITM seq 309/310/320/335.
 function derivedSessionOf(stamp) {
-  return uuidish(`raccoon-session|${stamp}`)
+  return stableUuid(sessionIdCache, `derived|${stamp}`)
 }
 
 // conversationStamp is what a conversation's session id is derived from when
@@ -2999,13 +3496,12 @@ function conversationStamp(body, account) {
 
 // turnOf is the message a request answers: the user messages count, so the
 // tool-call steps of one turn share an id and the next message the user sends
-// gets a new one. The shape is the desktop client's fallback,
-// <session>-turn-<n>, used when the host sends no turn id.
+// gets a new one. MITM seq 309/310/320 confirms a plain UUID shared by the turn.
 function turnOf(session, body) {
   const messages = Array.isArray(body?.messages) ? body.messages : []
   const users = messages.filter((message) => message?.role === "user")
-  if (!users.length) return ""
-  return `${session}-turn-${users.length}`
+  if (!users.length || !session) return ""
+  return stableUuid(turnIdCache, `${session}|${users.length}`)
 }
 
 // ---- Plugin export ----------------------------------------------------------
@@ -3213,20 +3709,18 @@ export const RaccoonAuthPlugin = async ({ client, magpie } = {}, options = {}) =
               // 审计 BUG-G：非官方客户端头正是 200109 限制的触发条件之一。
               const inbound = new Headers(init?.headers ?? req?.headers)
               const session = sessionFor(inbound, parsedBody, cred?.uid || cred?.accountId || "")
-              const headers = new Headers(clientChatHeaders())
-              // 流式请求要按 SSE 协商：客户端头模板是 application/json，
-              // 不覆盖的话上游看到的是「非流式」，按 Accept 决策的网关会
-              // 直接回一坨 JSON（审计 BUG-G）。
-              if (wantsStream) headers.set("Accept", "text/event-stream")
+              const headObj = orderedChatHeaders(clientChatHeaders(process.platform, process.arch), cred, session, parsedBody)
+              const headers = new Headers(clientChatHeaders(process.platform, process.arch))
+              // MITM 2027-01-01：官方 chat 即使返回 SSE 也发 Accept: application/json，
+              // 且主对话不带 X-RACCOON-Call-Kind（仅辅助调用带 title_generate 等）。
               headers.set("Authorization", "Bearer " + cred.access)
-              headers.set("X-RACCOON-Call-Kind", "session_turn")
-              // 0.4.26：不再发 X-RACCOON-Retry-Attempt —— 逆向到的桌面客户端没有这个头，
-              // 重试次数是自己的内部状态，发出去等于主动标记「这不是官方客户端」。
-              // 重试次数只进本地观测（raccoon-usage.json 的 retries 计数）。
+              // 0.4.26：不发 X-RACCOON-Retry-Attempt；重试次数只进本地观测。
               if (session) {
                 headers.set("X-RACCOON-Session-ID", session)
                 const turn = turnOf(session, parsedBody)
                 if (turn) headers.set("X-RACCOON-Turn-ID", turn)
+                const title = safeTitle(firstUserText(parsedBody))
+                if (title) headers.set("X-RACCOON-Title", title)
               }
               // 显式 chat 超时优先；否则非流式吃 600s 兜底（流式由
               // idle+total 看门狗管，不加请求级计时器）。
@@ -3238,9 +3732,41 @@ export const RaccoonAuthPlugin = async ({ client, magpie } = {}, options = {}) =
                   : timeoutMs > 0 && signal
                     ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)])
                     : signal
-              return hostFetch(req ? req.url : input, {
+              const url = req ? req.url : String(input)
+              const method = init?.method ?? req?.method ?? "POST"
+              const mode = sidecarTransportMode()
+              // 只有 chat 端点走 sidecar；目录/鉴权等非 chat 路径仍走 hostFetch。
+              if (mode !== "undici" && /\/chat\/completions(?:\?|$)/.test(url)) {
+                let bodyObj = null
+                try {
+                  bodyObj = typeof bodyText === "string" ? JSON.parse(bodyText) : null
+                } catch {}
+                if (!bodyObj || typeof bodyObj !== "object" || Array.isArray(bodyObj)) {
+                  return new Response(
+                    JSON.stringify({
+                      error: { message: "商汤小浣熊sidecar 请求体不是 JSON 对象，已拒绝出网", type: "invalid_request_error", code: "raccoon_sidecar_bad_body" },
+                    }),
+                    { status: 400, headers: { "Content-Type": "application/json", "X-Magpie-Sign-In": "kept" } },
+                  )
+                }
+                const timeoutS = timeoutMs > 0 ? timeoutMs / 1000 : Number(headObj["x-stainless-read-timeout"]) || 1200
+                return sidecarChat(
+                  { url, method, headers: headObj, body: bodyObj, timeout_s: timeoutS, signal: timed },
+                  {
+                    fallbackFetch: () =>
+                      hostFetch(url, {
+                        ...init,
+                        method,
+                        headers,
+                        body: bodyText,
+                        signal: timed,
+                      }),
+                  },
+                )
+              }
+              return hostFetch(url, {
                 ...init,
-                method: init?.method ?? req?.method ?? "POST",
+                method,
                 headers,
                 body: bodyText,
                 signal: timed,
@@ -3367,7 +3893,12 @@ export const RaccoonAuthPlugin = async ({ client, magpie } = {}, options = {}) =
                 // 网层错误（连接重置/DNS 等，响应头都没拿到）：大概率发送前失败，
                 // 重发安全；但无法排除「上游已收到、响应前重置」，故只重试 netRetryMax
                 // 次（默认 1，独立于 HTTP 瞬态 retryMax=3），把双计费窗口压到最小。
-                if (netAttempts < netRetryMax()) {
+                //
+                // [D1] 计费生成 POST 的连接层重发也必须过 postRetryMax() 闸门。
+                // ECONNRESET / socket hang up 完全可能是「上游已收到、生成中途被断开」，
+                // 再发一次就是双倍计费；同一分钟内同体连发两次又是「异常调用」风控特征。
+                // 现在默认一次都不重发；显式 RACCOON_POST_RETRY_MAX>0 才恢复这条重试。
+                if (postRetryMax() > 0 && netAttempts < netRetryMax()) {
                   netAttempts += 1
                   const waitMs = backoffMs(netAttempts)
                   dbg("net_retry", { account: acctTag(accountKey), netAttempts, waitMs })
@@ -3377,8 +3908,18 @@ export const RaccoonAuthPlugin = async ({ client, magpie } = {}, options = {}) =
                 throw e
               }
 
+              // [sidecar] 本地 fail-closed 429：预算闸/pacing/并发闸都已在 sendOnce 前
+              // 生效，但这是本地传输不可用（未触达上游），不喂给 paceFeedback /
+              // breakerRecord / seatRotation，也不做任何重试。
+              if (res?.headers?.get?.("X-Magpie-Rate-Limit-Local") === "sidecar-unavailable") {
+                dbg("sidecar_fail_closed", { account: acctTag(accountKey), retryAfterS: res.headers.get("Retry-After") })
+                break
+              }
+
               // 200 + JSON 业务信封归一（code!==0 → 真实错误状态码）
               res = await normalizeEnvelope(res, { textPlain: !wantsStream })
+              // [D6] SSE 帧内错误在治理层之前归一，使 200109 等触发既有全局停发。
+              res = await sseErrorGate(res)
 
               if (res.status === 401 && refreshUsable(a.refresh, a.access) && a.source !== "desktop" && !didRenew) {
                 let refreshed = false
@@ -3472,6 +4013,23 @@ export const RaccoonAuthPlugin = async ({ client, magpie } = {}, options = {}) =
                 }
               }
 
+              // 厂商内容安全闸（400/403，无业务码）：换一个座位把这次对话跑完。
+              // 换不到（或已经换过座位）就原样交给宿主——状态码、文案、错误分类
+              // 都不改；也绝不写冷却、绝不进熔断：内容问题不是账号问题，写 3h
+              // 冷却会把一个完全正常的账号静默停掉（本机 2026-12-30 的形态）。
+              if (!resendFailed && !res.ok) {
+                const guard = await safetyRejectedAnswer(res)
+                if (guard) {
+                  noteOutcome("rejected", accountKey)
+                  dbg("safety_rejected", {
+                    account: acctTag(accountKey),
+                    status: res.status,
+                    said: String(guard.said || "").slice(0, 80),
+                  })
+                  if (rotateSeat("safety")) continue
+                }
+              }
+
               // 429 / 200113 短限流：先把「你太快了」喂回 pacing（该账号基线抬升），
               // 再试换座位；换不到才走下面的本地退避重试。
               if (res.status === 429) {
@@ -3481,20 +4039,27 @@ export const RaccoonAuthPlugin = async ({ client, magpie } = {}, options = {}) =
                 if (rotateSeat("rate_limited")) continue
               }
 
+              // [RA-26/D1] 计费生成 POST **绝不自动重发**。
+              // 旧实现：非流式路径对 5xx/429 重发最多 retryMax()（默认 3）次。
+              // 危害有两层：
+              //   1) 计费生成 POST 一经发出就可能已开始扣费，重发＝双倍计费；
+              //   2) 同一请求体短时间内连发 4 次，正是「异常调用」最典型的形态，
+              //      直接喂给 200109 封号检测器（厂商侧看得一清二楚）。
+              // 现在 chat POST 的 5xx/429 一律不重发：原样返回真实状态码 +
+              // Retry-After，把重试决策交回宿主。连接层重试仍由 netRetryMax
+              // 负责（那一路是「响应头都没拿到」，发送前失败的概率高得多）。
+              // RACCOON_POST_RETRY_MAX 可显式放宽（默认 0）。
               const tr = classifyTransient(res.status)
-              if (tr.transient && attempt < maxRetries && !resendFailed) {
-                // 流式请求体不重试：上游可能已经开始生成并计费
-                if (!wantsStream) {
-                  attempt += 1
-                  if (res.status === 429) retried429 += 1
-                  noteOutcome("retries")
-                  const waitMs = retryAfterMsOf(res) || backoffMs(attempt)
-                  dbg("http_retry", { account: acctTag(accountKey), status: res.status, attempt, waitMs })
-                  // 丢弃的响应 body 要显式取消，否则重试风暴下连接一直挂着
-                  res.body?.cancel().catch(() => {})
-                  await sleep(waitMs)
-                  continue
-                }
+              if (tr.transient && !wantsStream && attempt < postRetryMax() && !resendFailed) {
+                attempt += 1
+                if (res.status === 429) retried429 += 1
+                noteOutcome("retries")
+                const waitMs = retryAfterMsOf(res) || backoffMs(attempt)
+                dbg("http_retry", { account: acctTag(accountKey), status: res.status, attempt, waitMs })
+                // 丢弃的响应 body 要显式取消，否则重试风暴下连接一直挂着
+                res.body?.cancel().catch(() => {})
+                await sleep(waitMs)
+                continue
               }
 
               // 429 归一：上游没给 Retry-After 时补一个（退避时长），
@@ -3726,6 +4291,8 @@ export const _internal = {
   desktopHeaders,
   restrictedSaid,
   restrictedAnswer,
+  safetyRejectedSaid,
+  safetyRejectedAnswer,
   normalizeEnvelope,
   cachedQueryUsage,
   usageCache,
@@ -3756,9 +4323,27 @@ export const _internal = {
   backoffMs,
   retryMax,
   netRetryMax,
+  postRetryMax,
   chatTimeoutMs,
   nonStreamTimeoutMs,
   CLAIM_OPENED,
   DAILY_CLAIM_HINT,
   CLAIM_PAGE,
+  sidecarChat,
+  sidecarTransportMode,
+  sidecarFailClosedResponse,
+  closeSidecar,
+  resetSidecar,
+  sidecarState,
+  redactSensitive,
+  encodeNdjson,
+  decodeNdjsonLine,
+  responseFromFrames,
+  SidecarUnavailableError,
+  envelopeFailureOf,
+  vendorErrorOf,
+  sseErrorGate,
+  safeTitle,
+  firstUserText,
+  orderedChatHeaders,
 }

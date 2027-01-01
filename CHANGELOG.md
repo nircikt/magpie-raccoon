@@ -2,6 +2,46 @@
 
 fork of `magpie-community/plugins` `packages/raccoon`（@magpie-community/opencode-raccoon-auth）。
 
+## 0.4.27 — 2027-01-01
+
+**同栈 Python sidecar 出网（默认）**：`Node sidecar.mjs → python/box_agent_bridge.py`（openai 2.8.0 / httpx 0.28.1 / CPython 3.12.13 / OpenSSL 3.5.5）。TLS ClientHello（JA3/JA4）、26 项出网头序/大小写/值、请求体键序与 SSE 语义对齐官方 MITM 基线；sidecar 不可用时 fail-closed 429 + `Retry-After`，不静默降级 undici。
+
+**网关头值守卫**：`X-RACCOON-Title` 由 `safeTitle()` 清洗为可打印 ASCII（≤32 字符；纯非 ASCII 回退官方 `Box-Agent`；空输入不发），修复中文/多行 prompt 触发的 502 `Header 'X-RACCOON-Title' has invalid value`（codex / dsh 路由均复现）。
+
+**代理环境隔离**：桥的两条 httpx 客户端固定 `trust_env=False` + `verify=SSL_CERT_FILE or True`，修复 `NO_PROXY` 含 `[::1]` 时的 `InvalidURL: Invalid port: ':1]'` 与 429 fail-closed，同时保留自定义 CA 支持。
+
+验证：`node scripts/check.mjs` = `CHECK PASS`；`node --test tests/*.test.mjs` = 251/251；G1–G6 全过；中文多行 prompt 端到端往返通过。
+
+## 未发布（本地补丁，未经上游活体验证）
+
+**一、计费生成 POST 不再自动重发（`RACCOON_POST_RETRY_MAX`，默认 0）**
+
+旧实现：非流式对话路径对 5xx/429 重发最多 `RACCOON_RETRY_MAX`（默认 3）次。两层危害：
+
+1. 计费生成 POST 一经发出就可能已开始扣费，重发＝双倍计费；
+2. 同一请求体数百毫秒内连发 4 次，是「异常调用」最典型的形态。
+
+现在对话 POST 的 5xx/429 一律原样返回真实状态码 + `Retry-After`，把重试决策交回宿主；
+连接层失败（响应头都没拿到）仍由 `RACCOON_NET_RETRY_MAX` 负责。需要旧行为时显式设
+`RACCOON_POST_RETRY_MAX=3`。相关：收到 `200109` 账号限制即停止发送，不换号续发。
+
+**二、出网头形状可切换（`RACCOON_FINGERPRINT`）**
+
+`official`（默认）/ `relay` / `legacy` / `minimal` 四档。`official` 依据静态逆向把 `x-client-*`
+的取值修正为官方 Box-Agent 的形状：`x-client-name`→`raccoon-work`、`x-client-platform`→
+`desktop-windows`（无 arch 后缀）、`x-client-version`→客户端实际版本、补 `x-client-device-id`
+与 `X-Raccoon-Runtime-Id`。
+
+> **验证状态：不完整。** 上述取值来自 `商汤小浣熊.exe` / `boxacp.exe` 的静态线索
+> （`box_agent/llm/openai_client.py`、`client_info.py`），**没有**抓到线上真实对话请求作比对，
+> 也没有证据表明模拟这些头能降低封号概率。把 `RACCOON_FINGERPRINT` 设回 `relay` 即可退回
+> 「只发 `content-type`」的最小形状。
+
+**三、回归**
+
+本地 `node --test`：**245 项全部通过**（含新增的 POST 不重发、指纹形状、429 `Retry-After`、
+熔断、401 刷新重试用例）。真实上游对话链路尚未验证。
+
 ## 0.4.26 — 2026-12-28
 
 **出网治理层（`governance.mjs`）：并发闸、自适应 pacing、每日预算与观测、多凭据轮换，外加一个自曝头下架。**

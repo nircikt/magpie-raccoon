@@ -191,6 +191,7 @@ test("loader.fetch 重试链：502 两次后成功（端到端，注入假 fetch
   process.env.RACCOON_REQUEST_JITTER_MS = "0"
   process.env.RACCOON_RETRY_BASE_MS = "10"
   process.env.RACCOON_RETRY_CAP_MS = "20"
+  process.env.RACCOON_POST_RETRY_MAX = "2" // 非流式计费 POST 的重发上限（默认 0，用例显式放宽）
   const mod = await import("./index.mjs")
   const { RaccoonAuthPlugin } = mod
   let calls = 0
@@ -223,6 +224,7 @@ test("loader.fetch：429 透传时补 Retry-After", async () => {
   process.env.RACCOON_REQUEST_JITTER_MS = "0"
   process.env.RACCOON_RETRY_BASE_MS = "10"
   process.env.RACCOON_RETRY_CAP_MS = "20"
+  process.env.RACCOON_POST_RETRY_MAX = "2"
   const mod = await import("./index.mjs")
   const { RaccoonAuthPlugin } = mod
   const fakeFetch = async () => new Response("", { status: 429 })
@@ -273,7 +275,8 @@ test("loader.fetch：熔断器在连败后本地拒绝并给 Retry-After", async
   cleanEnv()
   process.env.RACCOON_MIN_REQUEST_INTERVAL_MS = "0"
   process.env.RACCOON_REQUEST_JITTER_MS = "0"
-  process.env.RACCOON_RETRY_MAX = "1" // 每请求 1 次重试 = 2 次出网，缩短用例时长
+  process.env.RACCOON_RETRY_MAX = "1" // 连接层：每请求 1 次重试
+  process.env.RACCOON_POST_RETRY_MAX = "1" // 非流式计费 POST：1 次重发 = 2 次出网，缩短用例时长
   process.env.RACCOON_RETRY_BASE_MS = "10"
   process.env.RACCOON_RETRY_CAP_MS = "20"
   process.env.RACCOON_RISK_THRESHOLD = "2"

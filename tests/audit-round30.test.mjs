@@ -246,7 +246,8 @@ test("F13 复核：同一 chunk 补完的超长行与多字节 UTF-8 行也触�
 test("F16：客户端版本头与限制/限流休息时长可被环境变量覆盖", async () => {
   cleanEnv({ RACCOON_CLIENT_VERSION: "9.9.9", RACCOON_RESTRICTED_REST_S: "7200", RACCOON_RATE_LIMIT_REST_S: "45" })
   assert.equal(I.clientChatHeaders()["x-client-version"], "v9.9.9")
-  assert.equal(I.desktopHeaders()["X-Client-Version"], "v9.9.9")
+  // [RA-26] web API 走官方 buildClientHeaders：裸版本号（无 v）
+  assert.equal(I.desktopHeaders()["X-Client-Version"], "9.9.9")
   assert.equal(I.restrictedRestS(), 7200)
   assert.equal(I.rateLimitRestS(), 45)
   restoreEnv()

@@ -187,7 +187,7 @@ test("M2：SSE 有 data: 帧时看门狗续期，不误杀活跃流", async () =
   assert.match(text, /data: \[DONE\]/, "完整收尾")
 })
 
-test("N：流式请求出网带 Accept: text/event-stream，非流式仍是 application/json", async () => {
+test("N：流式与非流式请求均带 Accept: application/json（MITM seq 310），流式响应由服务端决定", async () => {
   cleanEnv()
   const h = await loaderOf(
     async () => new Response("data: [DONE]\n\n", { status: 200, headers: { "content-type": "text/event-stream" } }),
@@ -195,7 +195,7 @@ test("N：流式请求出网带 Accept: text/event-stream，非流式仍是 appl
   )
   try {
     await send(h, chatReq(true))
-    assert.equal(h.calls[0].headers.get("accept"), "text/event-stream", "流式必须按 SSE 协商")
+    assert.equal(h.calls[0].headers.get("accept"), "application/json", "官方流式请求也不改 Accept")
     await send(h, chatReq(false))
     assert.equal(h.calls[1].headers.get("accept"), "application/json", "非流式保持 JSON")
   } finally {
