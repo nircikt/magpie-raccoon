@@ -131,59 +131,11 @@ function dbg(event, fields = {}) {
 }
 
 // ---- 出网 fetch 层（F5） ------------------------------------------------------
-// 默认沿用宿主全局 fetch（Bun 会按 HTTPS_PROXY 环境变量走代理）。插件选项/环境变量
-// 可指定 proxy："direct"（绕过代理）或一个显式代理 URL。本地代理连接失败
-// （ECONNREFUSED proxyconnect）时，请求根本没出本机，自动用直连再试一次。
-const outbound = { impl: null, proxy: undefined }
+// 插件不提供自定义出网代理选项：完全跟随宿主网络环境（宿主的 fetch / HTTP(S)_PROXY）。
+// Node 22/24 原生 fetch 默认不读 HTTP(S)_PROXY，按宿主环境变量显式选 dispatcher；
+// Bun 或宿主注入的 fetch 直接沿用各自的网络栈。
+const outbound = { impl: null }
 const nativeFetch = globalThis.fetch
-function resolveProxy(magpie, options) {
-  let raw = options?.proxy
-  if (raw === undefined) {
-    try {
-      raw = magpie?.option?.(PROVIDER_ID, "proxy")
-    } catch {}
-  }
-  if (raw === undefined || raw === null || raw === "") raw = process.env.RACCOON_PROXY
-  const s = String(raw ?? "").trim()
-  if (!s) return undefined
-  if (/^(direct|off|none|false|0)$/i.test(s)) return ""
-  return s
-}
-// 只认「本地/显式代理连不上」这一类（请求没出本机）。普通 ECONNRESET/超时是上游
-// 响应层问题，不能改直连重发（可能已计费），由 netRetryMax 那套保守逻辑处理。
-const PROXY_DOWN_RE = /proxyconnect|failed to connect to (?:the )?proxy|proxy.*(?:refused|unreachable|ECONNREFUSED)/i
-const LOCAL_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "::ffff:127.0.0.1"])
-// F5 复核：Node/undici 的 fetch 拒绝通常只在外层给 "TypeError: fetch failed"，
-// 真正的原因（ECONNREFUSED 127.0.0.1:9）在 e.cause 链里。旧判据只看 e.message，
-// 于是随包 ProxyAgent 走死代理时永远识别不出「本地代理没开」，直连回退形同虚设。
-// 这里把 cause 链拼起来，并且只把「代理端点本身被拒」当作回退依据：
-// 目标站点自己 ECONNREFUSED（地址/端口不是代理）绝不能重发。
-function errorChain(e) {
-  const out = []
-  const seen = new Set()
-  let cur = e
-  while (cur && out.length < 8 && !seen.has(cur)) {
-    seen.add(cur)
-    out.push(cur)
-    cur = cur.cause
-  }
-  return out
-}
-function proxyEndpoint(sel, input) {
-  let raw = sel
-  if (raw === undefined) {
-    raw = envProxyUrlFor(input)
-  }
-  if (!raw) return null
-  try {
-    const u = new URL(raw)
-    const host = u.hostname.replace(/^\[|\]$/g, "").toLowerCase()
-    const port = Number(u.port) || (u.protocol === "https:" ? 443 : 80)
-    return { port, hosts: LOCAL_HOSTS.has(host) ? LOCAL_HOSTS : new Set([host]) }
-  } catch {
-    return null
-  }
-}
 function noProxyMatches(host, port, noProxy) {
   for (let p of String(noProxy ?? "").split(/[,\s]+/)) {
     p = p.trim().toLowerCase()
@@ -239,36 +191,15 @@ function envProxyUrlFor(input) {
   if (noProxyMatches(host, port, env.NO_PROXY ?? env.no_proxy ?? "")) return ""
   return raw
 }
-function isProxyDownError(e, sel, input) {
-  const nodes = errorChain(e)
-  const msg = nodes
-    .map((n) => [n?.code, n?.message, n?.address, n?.port].filter((v) => v !== undefined && v !== null && v !== "").join(" "))
-    .join(" | ")
-  if (!msg) return false
-  if (PROXY_DOWN_RE.test(msg)) return true
-  if (!/ECONNREFUSED/i.test(msg)) return false
-  const proxy = proxyEndpoint(sel, input)
-  if (!proxy) return false
-  const sameEndpoint = nodes.some(
-    (n) =>
-      String(n?.code ?? "").toUpperCase() === "ECONNREFUSED" &&
-      Number(n?.port) === proxy.port &&
-      proxy.hosts.has(String(n?.address ?? n?.hostname ?? "").toLowerCase()),
-  )
-  if (sameEndpoint) return true
-  const lower = msg.toLowerCase()
-  return [...proxy.hosts].some((h) => lower.includes(`${h}:${proxy.port}`))
-}
 // M3：Node 的全局 fetch 在进程启动时就固定了 dispatcher，运行期改 NODE_USE_ENV_PROXY
 // 或全局 dispatcher 都不保证生效且会污染宿主。这里用随包 vendor 的 undici 给每个请求
-// 显式指定 dispatcher：显式代理 → ProxyAgent；direct → 新建不读环境代理的 Agent。
-// Bun 原生认 init.proxy，继续走全局 fetch；注入的 options.fetch/magpie.fetch 优先。
+// 按宿主环境变量显式指定 dispatcher；宿主注入的 options.fetch/magpie.fetch 优先。
 const dispatchers = new Map()
 function dispatcherFor(proxy) {
-  const key = proxy === "" ? "\u0000direct" : proxy
+  const key = proxy
   let d = dispatchers.get(key)
   if (!d) {
-    d = proxy === "" ? new Agent() : new ProxyAgent(proxy)
+    d = new ProxyAgent(proxy)
     if (dispatchers.size >= 32) dispatchers.delete(dispatchers.keys().next().value)
     dispatchers.set(key, d)
   }
@@ -276,49 +207,12 @@ function dispatcherFor(proxy) {
 }
 async function hostFetch(input, init = {}) {
   const impl = outbound.impl
-  const sel = outbound.proxy
-  const call = (p) => {
-    if (impl) {
-      // [RA-26/D9] 宿主注入的 fetch 同样要吃代理。
-      // 旧实现把 p 原样传下去：p===undefined 时等于把「用什么代理」完全交给
-      // 注入实现自己决定，而它通常只认 NODE_USE_ENV_PROXY / 全局 dispatcher。
-      // 本机实测（routing/2026-12-30）出现过 3 连 getaddrinfo ENOTFOUND
-      // xiaohuanxiong.com：注入 fetch 直连、DNS 解析不了，插件却以为代理已生效。
-      // 这里在未显式指定代理时主动解析 env 代理并显式下发。
-      const explicit = p === undefined ? envProxyUrlFor(input) || "" : p
-      return impl(input, { ...init, proxy: explicit })
-    }
-    if (p === undefined) {
-      if (typeof Bun === "undefined" && globalThis.fetch === nativeFetch) {
-        const envProxy = envProxyUrlFor(input)
-        if (envProxy) return undiciFetch(input, { ...init, dispatcher: dispatcherFor(envProxy) })
-      }
-      return globalThis.fetch(input, init)
-    }
-    if (typeof Bun !== "undefined") return globalThis.fetch(input, { ...init, proxy: p })
-    return undiciFetch(input, { ...init, dispatcher: dispatcherFor(p) })
+  if (impl) return impl(input, init)
+  if (typeof Bun === "undefined" && globalThis.fetch === nativeFetch) {
+    const envProxy = envProxyUrlFor(input)
+    if (envProxy) return undiciFetch(input, { ...init, dispatcher: dispatcherFor(envProxy) })
   }
-  try {
-    return await call(sel)
-  } catch (e) {
-    const msg = String(e?.message || e)
-    if (sel !== "" && isProxyDownError(e, sel, input)) {
-      // 代理连接失败 = 请求没有出本机，POST 重发安全；改直连再试一次
-      dbg("proxy_fallback_direct", { reason: msg.slice(0, 120) })
-      return await call("")
-    }
-    // [RA-26/D9] 反向兜底：直连被 DNS 挡住、但本机明明配了代理时，改走 env 代理。
-    // 旧实现只做了 代理→直连 一个方向，于是「系统代理开着但进程直连」的机器上
-    // 全部请求都是 ENOTFOUND，用户看到的就是「插件不能用」。
-    if (sel === "" && /ENOTFOUND|EAI_AGAIN|ENETUNREACH|EHOSTUNREACH/i.test(msg)) {
-      const envProxy = envProxyUrlFor(input)
-      if (envProxy) {
-        dbg("direct_fallback_proxy", { reason: msg.slice(0, 120) })
-        return await call(envProxy)
-      }
-    }
-    throw e
-  }
+  return globalThis.fetch(input, init)
 }
 
 // F12：统一有界读取小 JSON 响应（手机号、续期结果、授权码换取等），超限视为读取失败。
@@ -2783,28 +2677,12 @@ async function autoClaimDaily(token, timeoutMs = Number(process.env.RACCOON_CLAI
 }
 
 // F26：令牌改走 stdin（JSON 一行），不再放进子进程环境变量（同用户进程可读 environ）。
-// 同时把出网代理选择传给子进程：direct 时清掉代理变量，显式代理时覆盖。
+// 代理环境完全继承宿主，插件不覆盖任何 HTTP(S)_PROXY / NO_PROXY。
 function childEnvForClaim() {
   const env = { ...process.env }
   delete env.RC_ACCESS_TOKEN
   env.RC_CLAIM_TOKEN_STDIN = "1"
-  const p = outbound.proxy
-  // M3：领取脚本是独立 Node 子进程：脚本内厂商请求用 vendor undici dispatcher，
-  // Chrome 按 RACCOON_CLAIM_PROXY 加 --proxy-server/--no-proxy-server；这里同步环境
-  // 代理只是 Node 24 的兜底，CDP 本机回环必须始终直连（NO_PROXY）。
-  env.RACCOON_CLAIM_PROXY = p === "" ? "direct" : p || ""
-  if (p === "") {
-    for (const k of ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "https_proxy", "http_proxy", "all_proxy"]) delete env[k]
-    env.NO_PROXY = "*"
-    env.NODE_USE_ENV_PROXY = "0"
-  } else if (p) {
-    for (const k of ["HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy"]) env[k] = p
-    delete env.ALL_PROXY
-    delete env.all_proxy
-    env.NO_PROXY = "localhost,127.0.0.1,::1"
-    env.no_proxy = env.NO_PROXY
-    env.NODE_USE_ENV_PROXY = "1"
-  }
+  delete env.RACCOON_CLAIM_PROXY
   return env
 }
 
@@ -3507,10 +3385,8 @@ function turnOf(session, body) {
 // ---- Plugin export ----------------------------------------------------------
 
 export const RaccoonAuthPlugin = async ({ client, magpie } = {}, options = {}) => {
-  // F5：出网统一走可注入的 fetch（options.fetch / magpie.fetch），并解析代理选择：
-  // 插件选项 proxy / 环境变量 RACCOON_PROXY：留空跟随宿主，direct 直连，或显式代理 URL。
+  // F5：出网跟随宿主环境，仅允许宿主注入 fetch（options.fetch / magpie.fetch）。
   outbound.impl = typeof options?.fetch === "function" ? options.fetch : typeof magpie?.fetch === "function" ? magpie.fetch : null
-  outbound.proxy = resolveProxy(magpie, options)
   // M3：Node 路不再改宿主环境变量/全局 dispatcher；每个请求由 hostFetch 指定
   // 自己的 undici dispatcher（ProxyAgent 或 direct Agent），见文件上方 dispatcherFor。
   // 请求体无损去重默认开；显式关闭（magpie 插件选项 body_dedupe=false）才不做。
@@ -3576,12 +3452,6 @@ export const RaccoonAuthPlugin = async ({ client, magpie } = {}, options = {}) =
           label: "请求体无损去重",
           description: "（默认开）只折叠逐字节完全相同的重复消息：相邻的全等消息（任意角色，含用户连发两条完全一样的内容）与重复出现的相同 system/developer 消息。已不再做「整段砍半」；删的是纯重复、不丢信息。小浣熊按输入 token 计积分，重复部分不再重复扣费。",
           default: true,
-        },
-        {
-          key: "proxy",
-          label: "出网代理",
-          description: "留空 = 跟随宿主环境变量（HTTPS_PROXY）；填 direct 绕过本地代理直连；也可填 http://127.0.0.1:7897 这样的代理 URL。本地代理连接被拒（ECONNREFUSED）时会自动改直连重试一次。",
-          default: "",
         },
       ],
       async refresh(auth) {
@@ -4210,7 +4080,6 @@ export const _internal = {
   isCheckinGrantBill,
   hostFetch,
   outbound,
-  resolveProxy,
   holdAccount,
   holdClear,
   holdReasonOf,

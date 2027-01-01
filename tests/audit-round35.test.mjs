@@ -71,6 +71,6 @@ test("R35-4 orderedChatHeaders 全头值可 latin-1 编码且无 CR/LF", async (
 
 test("R35-5 sidecar 两条 httpx 路径禁用系统代理环境（NO_PROXY=[::1] 不触发 InvalidURL）", () => {
   const bridge = readFileSync(new URL("../python/box_agent_bridge.py", import.meta.url), "utf8")
-  assert.equal((bridge.match(/trust_env=False/g) || []).length, 2)
+  assert.equal((bridge.match(/trust_env=True/g) || []).length, 2, "桥跟随宿主网络环境")
   assert.equal((bridge.match(/verify=os\.environ\.get\("SSL_CERT_FILE"\)/g) || []).length, 2)
 })

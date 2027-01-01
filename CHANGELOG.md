@@ -2,6 +2,14 @@
 
 fork of `magpie-community/plugins` `packages/raccoon`（@magpie-community/opencode-raccoon-auth）。
 
+## 0.4.28 — 2027-01-01
+
+**移除「出网代理」插件选项**：插件不再提供自定义代理配置或直连/代理双向回退，出网完全跟随宿主网络环境（`fetch` / `HTTP(S)_PROXY` / `NO_PROXY`），适配不同用户的网络。领取子进程不再覆盖代理环境变量；Python 桥恢复 `trust_env=True` 并保留 `SSL_CERT_FILE` 自定义 CA 支持。
+
+**NO_PROXY 兼容**：桥启动前规范化 `NO_PROXY` 中的 IPv6 方括号条目（`[::1]` → `::1`），规避 httpx 0.28 的 `InvalidURL: Invalid port: ':1]'` 导致的 429 fail-closed；对用户其余代理选择无影响。
+
+验证：`node scripts/check.mjs` = `CHECK PASS`；`node --test tests/*.test.mjs` = 247/247；回环 G2/G3/G5/G6 与中文标题端到端全过。
+
 ## 0.4.27 — 2027-01-01
 
 **同栈 Python sidecar 出网（默认）**：`Node sidecar.mjs → python/box_agent_bridge.py`（openai 2.8.0 / httpx 0.28.1 / CPython 3.12.13 / OpenSSL 3.5.5）。TLS ClientHello（JA3/JA4）、26 项出网头序/大小写/值、请求体键序与 SSE 语义对齐官方 MITM 基线；sidecar 不可用时 fail-closed 429 + `Retry-After`，不静默降级 undici。

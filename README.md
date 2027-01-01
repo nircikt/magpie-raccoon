@@ -125,13 +125,10 @@ stderr 全程脱敏（Authorization / Bearer / JWT / Cookie 一律打码）。
 - `body_dedupe`：请求体无损去重，默认开。只折叠逐字节完全相同的重复消息：相邻的全等消息
   （任意角色，含用户连发两条完全一样的内容）与重复出现的相同 system/developer 消息。
   已不再做「整段砍半」；删的是纯重复、不丢信息。小浣熊按输入 token 计积分，重复部分不再重复扣费。
-- `proxy`：出网代理，默认空 = 跟随宿主环境变量（`HTTPS_PROXY` 等）；填 `direct` 直连；也可填
-   `http://127.0.0.1:7897` 这样的代理 URL。本地代理连接被拒（`proxyconnect ECONNREFUSED`）时
-   请求根本没出本机，插件会自动改直连再试一次。
-   Node 运行时通过随包 undici 给每个请求指定 dispatcher（显式代理 → `ProxyAgent`；
-   `direct` → 不读环境代理的 `Agent`），不改宿主环境变量或全局 dispatcher；Bun 用原生 `init.proxy`。
-   领取子进程的厂商请求走同一 dispatcher，Chrome 按选择加 `--proxy-server` / `--no-proxy-server`；
-   CDP 本机回环（127.0.0.1）始终直连，不受代理影响。
+
+出网不提供插件级代理选项，完全跟随宿主网络环境（宿主的 `fetch` / `HTTP(S)_PROXY` / `NO_PROXY`）。
+Node 22/24 原生 fetch 默认不读环境代理，插件按宿主环境变量给每个请求选随包 undici 的
+`ProxyAgent`，不修改宿主环境变量或全局 dispatcher；领取子进程与 Python sidecar 同样继承宿主环境。
 
 ## 环境变量
 
@@ -226,8 +223,7 @@ stderr 全程脱敏（Authorization / Bearer / JWT / Cookie 一律打码）。
 | `RACCOON_TOP_BALANCE_FILE` | `<magpie 配置目录>/raccoon-top-balance.json` | 最高余额落盘路径 |
 | `RACCOON_COOLDOWN_FILE` | `<magpie 配置目录>/raccoon-cooldowns.json` | 熔断/限制/余额暂停落盘路径；`off` 关闭落盘 |
 | `RACCOON_LOCK_TIMEOUT_MS` | `1500` | 落盘读改写跨进程锁的等待上限 |
-| `RACCOON_CLAIM_PROXY` | （自动） | 插件传给领取子进程与 Chrome 的代理选择（`direct` 或代理 URL），跟随 magpie 代理/选项 `proxy`；一般无需手设 |
-| `RACCOON_PROXY` | 空 | 等同插件选项 `proxy`（`direct` 或代理 URL） |
+| `RACCOON_CLAIM_PROXY` | 空 | 领取脚本/Chrome 的可选代理覆盖（`direct` 或代理 URL）；一般无需手设，默认继承宿主环境 |
 
 **Python sidecar 传输**
 
@@ -288,8 +284,8 @@ CI（`.github/workflows/ci.yml`）在 ubuntu + windows 双矩阵用 Node 24 跑 
 
 ## 问题排查
 
-- **上游全 502 / `proxyconnect ECONNREFUSED`**：插件出网默认跟随宿主代理。本地代理挂掉时插件会
-  自动直连回退一次；若仍失败，给插件设 `proxy: direct`（插件选项）或 `RACCOON_PROXY=direct`。
+- **上游全 502 / `proxyconnect ECONNREFUSED`**：插件出网跟随宿主环境，请检查宿主的
+  `HTTP(S)_PROXY` / `NO_PROXY` 设置或本地代理是否运行。
 - **积分余额不足被反复打**：插件把它归为账号级 402 + 本地暂停（`Retry-After`），用量钩子读到
   余额恢复后自动清除暂停；充值/次日发放后可强制 `magpie provider off raccoon` + `on`。
 - **账号被限制（200109）**：插件返回 429 + 3 小时 `Retry-After`，并把冷却写进 `raccoon-cooldowns.json`，

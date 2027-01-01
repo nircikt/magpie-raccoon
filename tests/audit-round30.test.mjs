@@ -482,29 +482,23 @@ test("F2：Credits 消耗更快时保留路由权重；余额 0 无账单也输�
   }
 })
 
-// ---- F5 代理选择与直连回退 ----
-test("F5：resolveProxy 解析 direct/URL/默认；代理连接失败自动直连回退", async () => {
+// ---- F5 出网跟随宿主，无自定义代理选项 ----
+test("F5：插件不暴露 proxy 选项，出网完全交给宿主 fetch", async () => {
   cleanEnv()
-  assert.equal(I.resolveProxy({}, { proxy: "direct" }), "")
-  assert.equal(I.resolveProxy({}, { proxy: "http://127.0.0.1:7897" }), "http://127.0.0.1:7897")
-  assert.equal(I.resolveProxy({}, {}), undefined)
-  const plugin = await RaccoonAuthPlugin({ client: { auth: { set: async () => {} } }, magpie: {} }, { proxy: "direct" })
-  assert.equal(I.outbound.proxy, "")
-  // 直连回退：第一次 proxyconnect 失败，第二次成功
+  const plugin = await RaccoonAuthPlugin({ client: { auth: { set: async () => {} } }, magpie: {} }, {})
+  assert.equal(plugin.auth.options.some((o) => o.key === "proxy"), false, "无出网代理选项")
+  assert.equal(I.outbound.proxy, undefined)
   let calls = 0
   I.outbound.impl = async () => {
     calls++
-    if (calls === 1) throw new Error("proxyconnect tcp: dial tcp 127.0.0.1:7897: connect ECONNREFUSED")
     return jsonRes({ ok: true })
   }
-  I.outbound.proxy = undefined
   try {
     const res = await I.hostFetch("https://xiaohuanxiong.com/api/web/llm/v2/model_catalog", {})
     assert.equal(res.status, 200)
-    assert.equal(calls, 2, "代理失败后直连重试一次")
+    assert.equal(calls, 1, "不做代理失败回退重发")
   } finally {
     I.outbound.impl = null
-    I.outbound.proxy = undefined
     restoreEnv()
   }
 })
@@ -613,21 +607,16 @@ test("M2：另一进程清除的 hold 写墓碑后，本进程重载不再复活
   }
 })
 
-// ---- M3 领取子进程 / Chrome 代理 ----
-test("M3：childEnvForClaim 显式代理开 NODE_USE_ENV_PROXY，direct 清代理并 NO_PROXY=*", async () => {
+// ---- M3 领取子进程继承宿主网络环境 ----
+test("M3：childEnvForClaim 不覆盖宿主代理环境", async () => {
   cleanEnv()
-  I.outbound.proxy = "http://127.0.0.1:7897"
-  let env = I.childEnvForClaim()
-  assert.equal(env.NODE_USE_ENV_PROXY, "1")
-  assert.equal(env.RACCOON_CLAIM_PROXY, "http://127.0.0.1:7897")
+  process.env.HTTPS_PROXY = "http://127.0.0.1:7897"
+  process.env.NO_PROXY = "127.0.0.1,localhost"
+  const env = I.childEnvForClaim()
   assert.equal(env.HTTPS_PROXY, "http://127.0.0.1:7897")
-  I.outbound.proxy = ""
-  env = I.childEnvForClaim()
-  assert.equal(env.RACCOON_CLAIM_PROXY, "direct")
-  assert.equal(env.NO_PROXY, "*")
-  assert.equal(env.NODE_USE_ENV_PROXY, "0")
-  assert.equal(env.HTTPS_PROXY, undefined)
-  I.outbound.proxy = undefined
+  assert.equal(env.NO_PROXY, "127.0.0.1,localhost")
+  assert.equal(env.RACCOON_CLAIM_PROXY, undefined)
+  assert.equal(env.RC_CLAIM_TOKEN_STDIN, "1")
   restoreEnv()
 })
 

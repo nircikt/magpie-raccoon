@@ -73,6 +73,26 @@ from __future__ import annotations
 import os
 import sys
 
+
+def _normalize_no_proxy() -> None:
+    """httpx 0.28 的 NO_PROXY 解析遇到 IPv6 方括号条目（如 [::1]）会抛
+    InvalidURL: Invalid port: ':1]'；去掉方括号保留语义，其余代理选择不变。"""
+    for key in ("NO_PROXY", "no_proxy"):
+        raw = os.environ.get(key)
+        if not raw:
+            continue
+        parts = []
+        for item in raw.split(","):
+            p = item.strip()
+            if p.startswith("[") and p.endswith("]"):
+                p = p[1:-1]
+            if p:
+                parts.append(p)
+        os.environ[key] = ",".join(parts)
+
+
+_normalize_no_proxy()
+
 OFFICIAL_INTERNAL_DEFAULT = r"D:\@raccoonoffice-desktop\resources\box-agent-runtime\bin\_internal"
 
 
@@ -480,7 +500,7 @@ class OfficialAsyncOpenAI:
             http_client=DefaultAsyncHttpxClient(
                 follow_redirects=True,
                 limits=DEFAULT_CONNECTION_LIMITS,
-                trust_env=False,
+                trust_env=True,
                 verify=os.environ.get("SSL_CERT_FILE") or True,
             ),
         )
@@ -530,7 +550,7 @@ class HttpxTransport:
             timeout=httpx.Timeout(timeout_s),
             follow_redirects=True,
             limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
-            trust_env=False,
+            trust_env=True,
             verify=os.environ.get("SSL_CERT_FILE") or True,
         )
 

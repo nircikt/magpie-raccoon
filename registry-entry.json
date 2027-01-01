@@ -1,6 +1,6 @@
 {
   "package": "@magpie-community/opencode-raccoon-auth",
-  "version": "0.4.27",
+  "version": "0.4.28",
   "name": "商汤小浣熊raccoon",
   "providers": [
     "raccoon"
